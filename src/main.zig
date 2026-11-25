@@ -255,7 +255,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host)) return 1;
     } else {
         const load_mtp: bool = (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx") or std.mem.eql(u8, command, "serve"));
-        if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, ablation_path)) return 1;
+        if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, ablation_path, null)) return 1;
         engine.init(&model_weights, ctx, use_graphs, kv_format);
         engine.spec_threshold = spec_threshold;
         engine.use_prompt_lookup = use_prompt_lookup;

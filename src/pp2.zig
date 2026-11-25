@@ -84,6 +84,30 @@ pub fn entry_depth_norm_precomputed(segment_begin: u32) bool {
     return last_visit != 17 and last_visit != 29;
 }
 
+/// Weight-ownership predicates for the split load. `null` means a full
+/// single-GPU load with every tensor resident.
+pub fn owns_layer(owner_device: ?u32, layer_idx: u32) bool {
+    const owner = owner_device orelse return true;
+    return device_for_layer(layer_idx) == owner;
+}
+
+/// Embed lookup + embed_norm run only in segment 0 (GPU0).
+pub fn owns_embed(owner_device: ?u32) bool {
+    return owner_device == null or owner_device.? == 0;
+}
+
+/// Unembed, final_norm, and output_query run only in the final segment (GPU1).
+pub fn owns_lm_head(owner_device: ?u32) bool {
+    return owner_device == null or owner_device.? == 1;
+}
+
+/// GPU0's segment-end fused kernel computes the next segment's first-visit
+/// depth-norm; the pass-0 entry (layer 12, no use_prior) needs that layer's
+/// attn_norm on GPU0 even though GPU1 owns layer 12.
+pub fn loads_boundary_norm(owner_device: ?u32, layer_idx: u32) bool {
+    return owner_device != null and owner_device.? == 0 and layer_idx == split_layer;
+}
+
 test "12/12 ownership splits the 48 visits into six balanced segments" {
     const schedule = constants.build_visit_schedule();
     const ranges = segment_ranges(&schedule);
@@ -170,4 +194,23 @@ test "fused boundary entries are exactly the pending-post segment begins" {
         .{ .begin = 36, .precomputed = true },
     };
     for (expected) |e| try std.testing.expectEqual(e.precomputed, entry_depth_norm_precomputed(e.begin));
+}
+
+test "weight ownership partitions the layers with one boundary extra" {
+    // Full load owns everything.
+    try std.testing.expect(owns_layer(null, 0) and owns_layer(null, 23));
+    // 12/12 split: GPU0 owns 0..11, GPU1 owns 12..23.
+    try std.testing.expect(owns_layer(0, 0) and owns_layer(0, 11));
+    try std.testing.expect(!owns_layer(0, 12) and !owns_layer(0, 23));
+    try std.testing.expect(!owns_layer(1, 0) and !owns_layer(1, 11));
+    try std.testing.expect(owns_layer(1, 12) and owns_layer(1, 23));
+    // Embed and LM head live on opposite ends of the pipeline.
+    try std.testing.expect(owns_embed(null) and owns_lm_head(null));
+    try std.testing.expect(owns_embed(0) and !owns_embed(1));
+    try std.testing.expect(!owns_lm_head(0) and owns_lm_head(1));
+    // The only cross-boundary weight is GPU0's copy of layer 12's attn_norm.
+    try std.testing.expect(loads_boundary_norm(0, 12));
+    try std.testing.expect(!loads_boundary_norm(1, 12));
+    try std.testing.expect(!loads_boundary_norm(0, 13) and !loads_boundary_norm(0, 11));
+    try std.testing.expect(!loads_boundary_norm(null, 12));
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
+const pp2 = @import("pp2.zig");
 const safetensors = @import("safetensors.zig");
 const tiger = @import("tiger.zig");
 const vram_arena = @import("vram_arena.zig");
@@ -95,6 +96,7 @@ pub const ModelWeights = struct {
         load_mtp: bool,
         embed_on_host: bool,
         ablation_path: []const u8,
+        owner_device: ?u32,
     ) bool {
         tiger.assert(model_directory.len > 0);
         tiger.assert(self.arena.base_ptr == null);
@@ -169,6 +171,7 @@ pub const ModelWeights = struct {
             draft_vocab_count,
             has_ablation,
             has_ablation_detectors,
+            owner_device,
         );
         self.arena = vram_arena.VRAMArena.init(total_vram_bytes);
 
@@ -186,32 +189,37 @@ pub const ModelWeights = struct {
 
         // --- PASS 2: Upload & Pack Directly Into Contiguous VRAMArena ---
 
-        // Embeddings & top-level norms
-        if (embed_on_host) {
-            const ei = sf_main.lookup("model.llm.embed.weight");
-            const embed_bytes: usize = @as(usize, constants.vocab_padded_count) * constants.hidden_dim * 2;
-            tiger.assert(ei.byte_length == embed_bytes);
-            var h_ptr: ?*anyopaque = null;
-            tiger.assert_cuda(cuda.squid_cuda_malloc_host_pinned(&h_ptr, embed_bytes, 1));
-            tiger.assert(h_ptr != null);
-            self.pinned_host_embed = h_ptr;
-            const dst_slice = @as([*]u8, @ptrCast(h_ptr.?))[0..embed_bytes];
-            @memcpy(dst_slice, sf_main.data_slice(ei));
-            var dev_ptr: ?*anyopaque = null;
-            tiger.assert_cuda(cuda.squid_cuda_host_get_device_pointer(&dev_ptr, h_ptr.?));
-            self.embed = dev_ptr;
-            tiger.print_stdout(
-                "[weights] Embed table pinned in zero-copy host RAM (saved {d:.2} GiB VRAM)\n",
-                .{@as(f64, @floatFromInt(embed_bytes)) / (1024.0 * 1024.0 * 1024.0)},
-            );
-        } else {
-            self.embed = self.upload_bf16(&sf_main, "model.llm.embed.weight", @as(u64, constants.vocab_padded_count) * constants.hidden_dim);
+        // Embeddings & top-level norms. Embed lookup runs only in segment 0
+        // (GPU0); final_norm/unembed run only in the final segment (GPU1).
+        if (pp2.owns_embed(owner_device)) {
+            if (embed_on_host) {
+                const ei = sf_main.lookup("model.llm.embed.weight");
+                const embed_bytes: usize = @as(usize, constants.vocab_padded_count) * constants.hidden_dim * 2;
+                tiger.assert(ei.byte_length == embed_bytes);
+                var h_ptr: ?*anyopaque = null;
+                tiger.assert_cuda(cuda.squid_cuda_malloc_host_pinned(&h_ptr, embed_bytes, 1));
+                tiger.assert(h_ptr != null);
+                self.pinned_host_embed = h_ptr;
+                const dst_slice = @as([*]u8, @ptrCast(h_ptr.?))[0..embed_bytes];
+                @memcpy(dst_slice, sf_main.data_slice(ei));
+                var dev_ptr: ?*anyopaque = null;
+                tiger.assert_cuda(cuda.squid_cuda_host_get_device_pointer(&dev_ptr, h_ptr.?));
+                self.embed = dev_ptr;
+                tiger.print_stdout(
+                    "[weights] Embed table pinned in zero-copy host RAM (saved {d:.2} GiB VRAM)\n",
+                    .{@as(f64, @floatFromInt(embed_bytes)) / (1024.0 * 1024.0 * 1024.0)},
+                );
+            } else {
+                self.embed = self.upload_bf16(&sf_main, "model.llm.embed.weight", @as(u64, constants.vocab_padded_count) * constants.hidden_dim);
+            }
+            self.embed_norm = self.upload_bf16(&sf_main, "model.llm.embed_norm.weight", constants.hidden_dim);
         }
-        self.embed_norm = self.upload_bf16(&sf_main, "model.llm.embed_norm.weight", constants.hidden_dim);
-        self.final_norm = self.upload_bf16(&sf_main, "model.llm.norm.weight", constants.hidden_dim);
+        if (pp2.owns_lm_head(owner_device)) {
+            self.final_norm = self.upload_bf16(&sf_main, "model.llm.norm.weight", constants.hidden_dim);
+        }
 
         // Unembed (only first vocab_unpadded_count = 200,058 rows are usable)
-        {
+        if (pp2.owns_lm_head(owner_device)) {
             const ui = sf_main.lookup("model.llm.unembed.weight");
             const usable_bytes: usize = @as(usize, constants.vocab_unpadded_count) * constants.hidden_dim * 2;
             tiger.assert(ui.byte_length >= usable_bytes);
@@ -232,13 +240,28 @@ pub const ModelWeights = struct {
             const tname = std.fmt.bufPrint(&name_buf, "model.llm.attn_res.mlp_queries.{d}", .{layer_idx}) catch unreachable;
             self.mlp_queries[layer_idx] = self.upload_f32(&sf_main, tname, constants.hidden_dim);
         }
-        self.output_query = self.upload_f32(&sf_main, "model.llm.attn_res.output_query", constants.hidden_dim);
+        self.output_query = if (pp2.owns_lm_head(owner_device)) self.upload_f32(&sf_main, "model.llm.attn_res.output_query", constants.hidden_dim) else null;
         self.cross_pass_queries = self.upload_f32(&sf_main, "model.llm.middle_cycle_cross_pass_queries", 24 * constants.hidden_dim);
         self.cross_pass_kv_queries = self.upload_f32(&sf_main, "model.llm.middle_cycle_cross_pass_kv_queries", 24 * constants.hidden_dim);
 
-        // 24 physical layers
+        // 24 physical layers. A split load (owner_device set) uploads only the
+        // layers this device executes; GPU0 additionally gets layer 12's
+        // attn_norm because its segment-end fused kernel computes that layer's
+        // pass-0 entry depth-norm before handing off to GPU1.
         layer_idx = 0;
         while (layer_idx < constants.layer_count) : (layer_idx += 1) {
+            if (!pp2.owns_layer(owner_device, layer_idx)) {
+                if (pp2.loads_boundary_norm(owner_device, layer_idx)) {
+                    const lw_extra: *LayerWeights = &self.layers[layer_idx];
+                    lw_extra.is_global = constants.is_global_layer(layer_idx);
+                    lw_extra.attn_norm = self.upload_layer_bf16(&sf_main, layer_idx, "attn_norm.weight", constants.hidden_dim);
+                    // The engine's boundary fused kernel consults w_qrgs.kind
+                    // to decide half-precision outputs; keep the stub's kind
+                    // truthful without allocating the unowned matrix.
+                    lw_extra.w_qrgs.kind = @intFromEnum(dense_kind);
+                }
+                continue;
+            }
             const lw: *LayerWeights = &self.layers[layer_idx];
             lw.is_global = constants.is_global_layer(layer_idx);
 
@@ -385,13 +408,20 @@ pub const ModelWeights = struct {
 
         const elapsed_sec: f64 = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - start_ns)) / 1_000_000_000.0;
         const vram_gib: f64 = @as(f64, @floatFromInt(self.arena.capacity_bytes)) / (1024.0 * 1024.0 * 1024.0);
+        const owner_name: []const u8 = if (owner_device == null)
+            "full"
+        else if (owner_device.? == 0)
+            "GPU0 (layers 0-11)"
+        else
+            "GPU1 (layers 12-23)";
         tiger.print_stdout(
-            "[weights] Loaded mode={s} in {d:.2}s | VRAM={d:.2} GiB (1 arena, {d} tensors) | MTP={s} | Ablation={s}\n",
+            "[weights] Loaded mode={s} in {d:.2}s | VRAM={d:.2} GiB (1 arena, {d} tensors) | owner={s} | MTP={s} | Ablation={s}\n",
             .{
                 quant_mode.name(),
                 elapsed_sec,
                 vram_gib,
                 self.arena.allocation_count,
+                owner_name,
                 if (self.dspark.loaded != 0) "on" else "off",
                 if (!self.ablation.active) "off" else if (self.ablation.has_detectors) "gated-lda" else "plain",
             },
@@ -879,16 +909,19 @@ fn compute_total_vram_bytes(
     draft_vocab_count: u32,
     has_ablation: bool,
     has_ablation_detectors: bool,
+    owner_device: ?u32,
 ) u64 {
     const a = constants.vram_alignment_bytes;
     var total: u64 = 0;
 
-    if (!embed_on_host) {
+    if (!embed_on_host and pp2.owns_embed(owner_device)) {
         total += tiger.align_up_u64(@as(u64, constants.vocab_padded_count) * constants.hidden_dim * 2, a);
     }
-    total += tiger.align_up_u64(constants.hidden_dim * 2, a); // embed_norm
-    total += tiger.align_up_u64(constants.hidden_dim * 2, a); // final_norm
-    total += constants.linear_weight_vram_bytes(constants.vocab_unpadded_count, constants.hidden_dim, dense_kind); // unembed
+    if (pp2.owns_embed(owner_device)) total += tiger.align_up_u64(constants.hidden_dim * 2, a); // embed_norm
+    if (pp2.owns_lm_head(owner_device)) {
+        total += tiger.align_up_u64(constants.hidden_dim * 2, a); // final_norm
+        total += constants.linear_weight_vram_bytes(constants.vocab_unpadded_count, constants.hidden_dim, dense_kind); // unembed
+    }
 
     var l: u32 = 1;
     while (l < constants.layer_count) : (l += 1) {
@@ -899,12 +932,19 @@ fn compute_total_vram_bytes(
     while (l < constants.layer_count) : (l += 1) {
         total += tiger.align_up_u64(constants.hidden_dim * 4, a);
     }
-    total += tiger.align_up_u64(constants.hidden_dim * 4, a); // output_query
+    if (pp2.owns_lm_head(owner_device)) total += tiger.align_up_u64(constants.hidden_dim * 4, a); // output_query (lm-head owner)
     total += tiger.align_up_u64(24 * constants.hidden_dim * 4, a); // cross_pass_queries
     total += tiger.align_up_u64(24 * constants.hidden_dim * 4, a); // cross_pass_kv_queries
 
     l = 0;
     while (l < constants.layer_count) : (l += 1) {
+        if (!pp2.owns_layer(owner_device, l)) {
+            // Boundary extra: GPU0's copy of the split layer's attn_norm.
+            if (pp2.loads_boundary_norm(owner_device, l)) {
+                total += tiger.align_up_u64(constants.hidden_dim * 2, a);
+            }
+            continue;
+        }
         const is_glob = constants.is_global_layer(l);
         if (is_glob) {
             total += 3 * tiger.align_up_u64(constants.hidden_dim * 2, a);

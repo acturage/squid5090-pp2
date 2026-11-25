@@ -47,7 +47,7 @@ pub const PP2Engine = struct {
         var device: u32 = 0;
         while (device < pp2.device_count) : (device += 1) {
             tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device)));
-            if (!self.weights[device].load(model_directory, quant_mode, false, embed_on_host, "")) {
+            if (!self.weights[device].load(model_directory, quant_mode, false, embed_on_host, "", device)) {
                 tiger.print_stderr("[pp2] Failed to load weights on GPU{d}\n", .{device});
                 return false;
             }
@@ -101,7 +101,9 @@ pub const PP2Engine = struct {
     fn verify_weight_scales(self: *PP2Engine) void {
         var mismatches: usize = 0;
 
-        if (self.weights[0].unembed.global_scale != self.weights[1].unembed.global_scale) {
+        if (self.weights[0].unembed.data != null and self.weights[1].unembed.data != null and
+            self.weights[0].unembed.global_scale != self.weights[1].unembed.global_scale)
+        {
             mismatches += 1;
             tiger.print_stdout(
                 "[pp2-weights] unembed global_scale {d} != {d}\n",
@@ -111,6 +113,8 @@ pub const PP2Engine = struct {
 
         var layer: u32 = 0;
         while (layer < constants.layer_count) : (layer += 1) {
+            // Split loads: only compare tensors both packs actually own.
+            if (self.weights[0].layers[layer].w_qrgs.data == null or self.weights[1].layers[layer].w_qrgs.data == null) continue;
             const a = &self.weights[0].layers[layer];
             const b = &self.weights[1].layers[layer];
 
@@ -180,6 +184,21 @@ pub const PP2Engine = struct {
         while (layer < 18) : (layer += 1) {
             const a = &self.weights[0].layers[layer];
             const b = &self.weights[1].layers[layer];
+
+            // Split loads: GPU0 holds layers 0-11 (plus layer 12's boundary
+            // attn_norm), so cross-pack comparisons cover only the shared
+            // query arrays for layers this pair both fully owns.
+            if (a.w_qrgs.data == null or b.w_qrgs.data == null) {
+                if (!self.device_bytes_equal(@ptrCast(self.weights[0].attn_queries[layer - 1].?), @ptrCast(self.weights[1].attn_queries[layer - 1].?), constants.hidden_dim * 4)) {
+                    mismatches += 1;
+                    tiger.print_stdout("[pp2-weight-bytes] L{d} attn_query mismatch\n", .{layer});
+                }
+                if (!self.device_bytes_equal(@ptrCast(self.weights[0].mlp_queries[layer].?), @ptrCast(self.weights[1].mlp_queries[layer].?), constants.hidden_dim * 4)) {
+                    mismatches += 1;
+                    tiger.print_stdout("[pp2-weight-bytes] L{d} mlp_query mismatch\n", .{layer});
+                }
+                continue;
+            }
 
             const linears = [_]struct { name: []const u8, a: cuda.CLinearWeight, b: cuda.CLinearWeight }{
                 .{ .name = "w_qrgs", .a = a.w_qrgs, .b = b.w_qrgs },
