@@ -422,6 +422,25 @@ int32_t squid_cuda_memset_async(void* dst, int32_t value, size_t bytes, void* st
     return (int32_t)cudaMemsetAsync(dst, value, bytes, static_cast<cudaStream_t>(stream));
 }
 int32_t squid_cuda_device_sync() { return (int32_t)cudaDeviceSynchronize(); }
+int32_t squid_cuda_set_device(int32_t device) { return (int32_t)cudaSetDevice(device); }
+int32_t squid_cuda_device_can_access_peer(int32_t* out, int32_t device, int32_t peer) {
+    int can = 0;
+    cudaError_t e = cudaDeviceCanAccessPeer(&can, device, peer);
+    *out = can;
+    return (int32_t)e;
+}
+int32_t squid_cuda_device_enable_peer_access(int32_t device, int32_t peer) {
+    cudaError_t e = cudaSetDevice(device);
+    if (e != cudaSuccess) return (int32_t)e;
+    return (int32_t)cudaDeviceEnablePeerAccess(peer, 0);
+}
+int32_t squid_cuda_memcpy_peer_async(
+    void* dst, int32_t dst_device, const void* src, int32_t src_device, size_t bytes, void* stream
+) {
+    return (int32_t)cudaMemcpyPeerAsync(
+        dst, dst_device, src, src_device, bytes, static_cast<cudaStream_t>(stream)
+    );
+}
 int32_t squid_cuda_stream_create(void** out_stream) {
     cudaStream_t s = nullptr;
     cudaError_t e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);

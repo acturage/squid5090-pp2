@@ -5,6 +5,7 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
+const pp2 = @import("pp2.zig");
 const tiger = @import("tiger.zig");
 const vram_arena = @import("vram_arena.zig");
 const weights_mod = @import("weights.zig");
@@ -150,6 +151,8 @@ pub const Engine = struct {
     kv_format: constants.KVFormat = .fp8,
     current_position: i32 = 0,
     schedule: [constants.visit_count]constants.VisitInfo = undefined,
+    device_id: u32 = 0,
+    owner_device: ?u32 = null,
 
     arena: vram_arena.VRAMArena = .{},
     stream: ?*anyopaque = null,
@@ -294,6 +297,18 @@ pub const Engine = struct {
         use_graphs: bool,
         kv_format: constants.KVFormat,
     ) void {
+        self.init_owned(weights, context_tokens_max, use_graphs, kv_format, null, 0);
+    }
+
+    pub fn init_owned(
+        self: *Engine,
+        weights: *const weights_mod.ModelWeights,
+        context_tokens_max: u32,
+        use_graphs: bool,
+        kv_format: constants.KVFormat,
+        owner_device: ?u32,
+        device_id: u32,
+    ) void {
         tiger.assert(context_tokens_max >= 64);
         tiger.assert(self.arena.base_ptr == null);
 
@@ -301,8 +316,11 @@ pub const Engine = struct {
         self.context_tokens_max = context_tokens_max;
         self.use_graphs = use_graphs;
         self.kv_format = kv_format;
+        self.owner_device = owner_device;
+        self.device_id = device_id;
         self.schedule = constants.build_visit_schedule();
 
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device_id)));
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.aux_stream));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.fork_event, 1));
@@ -320,13 +338,21 @@ pub const Engine = struct {
             kv_format,
             has_dspark,
             expert_groups_bytes,
+            owner_device,
         );
         self.arena = vram_arena.VRAMArena.init(runtime_bytes);
 
         // Pass 2: carve every runtime buffer from the single contiguous VRAMArena
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
-            const is_glob: bool = self.schedule[vi].is_global;
+            const visit_info = self.schedule[vi];
+            const visit_owned: bool = if (owner_device) |owner|
+                pp2.device_for_layer(visit_info.physical_layer) == owner
+            else
+                true;
+            if (!visit_owned) continue;
+
+            const is_glob: bool = visit_info.is_global;
             const cap: u32 = if (is_glob) context_tokens_max else (constants.swa_window_tokens + prefill_local_attn_sub);
             const vfmt: constants.KVFormat = if (is_glob) kv_format else .bf16;
             self.kv_cap[vi] = @intCast(cap);
@@ -484,6 +510,7 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
         if (self.b1_graph_exec) |g| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(g));
         for (&self.spec_graph_exec) |*g| {
             if (g.*) |exec| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(exec));
@@ -512,10 +539,17 @@ pub const Engine = struct {
 
     pub fn reset(self: *Engine) void {
         tiger.assert(self.stream != null);
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
         self.current_position = 0;
         tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.d_pos), 0, @sizeOf(i32), self.stream));
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            const visit_owned: bool = if (self.owner_device) |owner|
+                pp2.device_for_layer(self.schedule[vi].physical_layer) == owner
+            else
+                true;
+            if (!visit_owned) continue;
+
             tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.k_ring[vi]), 0, constants.sconv_ring_slots * constants.kv_dim * 4, self.stream));
             tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.v_ring[vi]), 0, constants.sconv_ring_slots * constants.kv_dim * 4, self.stream));
             tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(self.attn_ring[vi]), 0, constants.sconv_ring_slots * constants.hidden_dim * 4, self.stream));
@@ -1166,7 +1200,9 @@ pub const Engine = struct {
         tiger.assert(end_i >= start_i);
         var i: u32 = start_i;
         // Fast batched Tensor Core + multi-token MoE prefill (chunks of 32..256, multiples of 8)
-        while (end_i - i >= 32 and (!compute_last_lm or end_i - i > 32)) {
+        // SQUID_NO_TC_PREFILL (diagnostic) forces the exact per-8 path so the
+        // single-GPU run is comparable against --pp2, which uses only per-8.
+        while (tiger.getenv("SQUID_NO_TC_PREFILL") == null and end_i - i >= 32 and (!compute_last_lm or end_i - i > 32)) {
             const avail: u32 = if (compute_last_lm) (end_i - i - 1) else (end_i - i);
             const chunk: u32 = @min(prefill_batch_max, avail & ~@as(u32, 7));
             if (chunk < 32) break;
@@ -1204,7 +1240,7 @@ pub const Engine = struct {
         tiger.assert(start_i < prompt_len);
         var i: u32 = start_i;
         // Fast batched Tensor Core + multi-token MoE prefill leaving 1..31 tokens for final lm_head chunk
-        while (prompt_len - i > 32) {
+        while (tiger.getenv("SQUID_NO_TC_PREFILL") == null and prompt_len - i > 32) {
             const avail: u32 = prompt_len - i - 1;
             const chunk: u32 = @min(prefill_batch_max, avail & ~@as(u32, 7));
             if (chunk < 32) break;
@@ -1912,21 +1948,127 @@ pub const Engine = struct {
         }
     }
 
+    fn debug_print_visit_state(self: *Engine, visit_idx: u32, batch_size: i32) void {
+        if (tiger.getenv("SQUID_DEBUG_VISIT_STATE") == null) return;
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
+        const rows: usize = @as(usize, @intCast(batch_size)) * constants.hidden_dim;
+        const count: usize = rows * 7;
+        const host = tiger.alloc_host_zeroed(f32, count);
+        defer tiger.free_host_slice(f32, host);
+        const host_bytes = @as([*]u8, @ptrCast(host.ptr));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes, @ptrCast(self.moe_down), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * @sizeOf(f32), @ptrCast(self.blocks), rows * 4 * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 5 * @sizeOf(f32), @ptrCast(self.residual), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 6 * @sizeOf(f32), @ptrCast(self.mlp_normed), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        const hash: u64 = tiger.hash_bytes_u64(host_bytes[0 .. count * @sizeOf(f32)]);
+        tiger.print_stdout("[dbg-visit] gpu={d} visit={d} batch={d} hash={d}\n", .{ self.device_id, visit_idx, batch_size, hash });
+    }
+
+    fn debug_print_entry_state(self: *Engine, visit_idx: u32, batch_size: i32, block_count: i32) void {
+        if (tiger.getenv("SQUID_DEBUG_ENTRY_STATE") == null) return;
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
+        const rows: usize = @as(usize, @intCast(batch_size)) * constants.hidden_dim;
+        const count: usize = rows * 6;
+        const host = tiger.alloc_host_zeroed(f32, count);
+        defer tiger.free_host_slice(f32, host);
+        const host_bytes = @as([*]u8, @ptrCast(host.ptr));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes, @ptrCast(self.hidden), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * @sizeOf(f32), @ptrCast(self.blocks), rows * 4 * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 5 * @sizeOf(f32), @ptrCast(self.residual), rows * @sizeOf(f32), self.stream));
+        var pos: i32 = 0;
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(&pos), @ptrCast(self.d_pos), @sizeOf(i32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        const hash: u64 = tiger.hash_bytes_u64(host_bytes[0 .. count * @sizeOf(f32)]);
+        const hidden_hash: u64 = tiger.hash_bytes_u64(host_bytes[0 .. rows * @sizeOf(f32)]);
+        const blocks_hash: u64 = tiger.hash_bytes_u64(host_bytes[rows * @sizeOf(f32) .. rows * 5 * @sizeOf(f32)]);
+        const resid_hash: u64 = tiger.hash_bytes_u64(host_bytes[rows * 5 * @sizeOf(f32) .. rows * 6 * @sizeOf(f32)]);
+        const attn_host = tiger.alloc_host_zeroed(u8, rows * @sizeOf(f32) + rows * 2);
+        defer tiger.free_host_slice(u8, attn_host);
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(attn_host.ptr), @ptrCast(self.attn_in[0]), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(attn_host.ptr + rows * @sizeOf(f32)), self.attn_in_h[0], rows * 2, self.stream));
+        const mlp_host = tiger.alloc_host_zeroed(f32, rows);
+        defer tiger.free_host_slice(f32, mlp_host);
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(mlp_host.ptr), @ptrCast(self.mlp_in), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        const attn_hash: u64 = tiger.hash_bytes_u64(attn_host);
+        const mlp_hash: u64 = tiger.hash_bytes_u64(@as([*]const u8, @ptrCast(mlp_host.ptr))[0 .. rows * @sizeOf(f32)]);
+        tiger.print_stdout("[dbg-entry] gpu={d} visit={d} batch={d} pos={d} blocks={d} hash={d} hidden_hash={d} blocks_hash={d} resid_hash={d} attn_hash={d} mlp_hash={d}\n", .{ self.device_id, visit_idx, batch_size, pos, block_count, hash, hidden_hash, blocks_hash, resid_hash, attn_hash, mlp_hash });
+    }
+
+    fn debug_print_boundary_state(self: *Engine, visit_idx: u32, batch_size: i32) void {
+        if (tiger.getenv("SQUID_DEBUG_BOUNDARY_STATE") == null) return;
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
+        const rows: usize = @as(usize, @intCast(batch_size)) * constants.hidden_dim;
+        const count: usize = rows * 8;
+        const host = tiger.alloc_host_zeroed(f32, count);
+        defer tiger.free_host_slice(f32, host);
+        const host_bytes = @as([*]u8, @ptrCast(host.ptr));
+
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes, @ptrCast(self.hidden), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * @sizeOf(f32), @ptrCast(self.blocks), rows * 4 * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 5 * @sizeOf(f32), @ptrCast(self.saved), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 6 * @sizeOf(f32), @ptrCast(self.prior_last), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(host_bytes + rows * 7 * @sizeOf(f32), @ptrCast(self.residual), rows * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        const hash: u64 = tiger.hash_bytes_u64(host_bytes[0 .. count * @sizeOf(f32)]);
+        tiger.print_stdout("[dbg-boundary] gpu={d} visit={d} batch={d} hash={d}\n", .{ self.device_id, visit_idx, batch_size, hash });
+    }
+
+    fn debug_print_final_state(self: *Engine, batch_size: i32) void {
+        if (tiger.getenv("SQUID_DEBUG_FINAL_STATE") == null) return;
+        const count: usize = @as(usize, @intCast(batch_size)) * constants.hidden_dim;
+        const host = tiger.alloc_host_zeroed(f32, count);
+        defer tiger.free_host_slice(f32, host);
+        var pos: i32 = 0;
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(&pos), @ptrCast(self.d_pos), @sizeOf(i32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(host.ptr), @ptrCast(self.mlp_normed), count * @sizeOf(f32), self.stream));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+        const hash: u64 = tiger.hash_bytes_u64(@as([*]const u8, @ptrCast(host.ptr))[0 .. count * @sizeOf(f32)]);
+        tiger.print_stdout("[dbg-final] gpu={d} pos={d} batch={d} hash={d}\n", .{ self.device_id, pos, batch_size, hash });
+    }
+
     fn record_target_forward(self: *Engine, batch_size: i32, commit_dspark: bool, compute_lm_head: bool) void {
+        _ = self.record_segment(batch_size, 0, constants.visit_count, commit_dspark, compute_lm_head);
+    }
+
+    pub fn record_segment(
+        self: *Engine,
+        batch_size: i32,
+        segment_begin: u32,
+        segment_end: u32,
+        commit_dspark: bool,
+        compute_lm_head: bool,
+    ) bool {
         tiger.assert(batch_size >= 1 and batch_size <= constants.mtp_block_size_max);
+        tiger.assert(segment_begin < segment_end and segment_end <= constants.visit_count);
+
+        var vi_check: u32 = segment_begin;
+        while (vi_check < segment_end) : (vi_check += 1) {
+            if (self.owner_device) |owner| {
+                tiger.assert(pp2.device_for_layer(self.schedule[vi_check].physical_layer) == owner);
+            }
+        }
+
         const w = self.weights.?;
         const b_usize: usize = @intCast(batch_size);
         // TC moe_down_tc_kernel sums all 8 expert slots in registers and writes [B, HIDDEN] directly into self.moe_down!
         const moe_slotted: u8 = 0;
 
-        cuda.squid_launch_embed_norm(w.embed.?, w.embed_norm.?, self.d_tokens, self.hidden, batch_size, self.stream);
+        if (segment_begin == 0) {
+            cuda.squid_launch_embed_norm(w.embed.?, w.embed_norm.?, self.d_tokens, self.hidden, batch_size, self.stream);
+        }
 
-        var block_count: i32 = 0;
-        var has_prior: bool = false;
+        var block_count: i32 = pp2.segment_initial_block_count(segment_begin);
+        var has_prior: bool = pp2.segment_initial_has_prior(segment_begin);
         var prev_mlp_pending: bool = false;
+        // Fused-boundary segments (begins 12/24/36) receive their entry
+        // depth-norm outputs from the previous device's segment-end fused
+        // kernel; recomputing them here would break bit-exact parity.
+        const entry_norm_precomputed: bool = pp2.entry_depth_norm_precomputed(segment_begin);
 
-        var vi: u32 = 0;
-        while (vi < constants.visit_count) : (vi += 1) {
+        var vi: u32 = segment_begin;
+        while (vi < segment_end) : (vi += 1) {
             const v = self.schedule[vi];
             const l: u32 = v.physical_layer;
             const lw: *const weights_mod.LayerWeights = &w.layers[l];
@@ -1996,7 +2138,12 @@ pub const Engine = struct {
                 n_out = 1;
             }
 
-            if (prev_mlp_pending) {
+            if (vi == segment_begin and entry_norm_precomputed) {
+                // The source device's segment-end fused kernel already
+                // produced this visit's depth-norm outputs (attn_in or
+                // mlp_in, half copies, partial) bit-exactly; they arrived
+                // with hidden/blocks/residual via peer copy.
+            } else if (prev_mlp_pending) {
                 const prev_lw: *const weights_mod.LayerWeights = &w.layers[self.schedule[vi - 1].physical_layer];
                 const prev_abl = ablation_slice(w, true, vi - 1);
                 cuda.squid_launch_mega_mlp_post_next_depth_norm(
@@ -2050,6 +2197,10 @@ pub const Engine = struct {
                     batch_size,
                     self.stream,
                 );
+            }
+
+            if (vi == 12 or vi == 24 or vi == 36) {
+                self.debug_print_entry_state(vi, batch_size, block_count);
             }
 
             if (use_prior) {
@@ -2262,6 +2413,10 @@ pub const Engine = struct {
             cuda.squid_launch_moe_gate_up_h(&lw.w13, self.mlp_normed_h, self.route_ids, self.exp_groups, self.moe_act_h, batch_size, self.stream);
             cuda.squid_launch_moe_down_h(&lw.w2, self.moe_act_h, self.route_ids, self.route_w, self.exp_groups, self.moe_down, batch_size, self.stream);
 
+            if (vi >= 12 and vi < 24) {
+                self.debug_print_visit_state(vi, batch_size);
+            }
+
             if (vi == 17 or vi == 29) {
                 const mlp_abl = ablation_slice(w, true, vi);
                 cuda.squid_launch_mega_mlp_post_res(
@@ -2279,9 +2434,104 @@ pub const Engine = struct {
                     self.stream,
                 );
                 prev_mlp_pending = false;
+                self.debug_print_boundary_state(vi, batch_size);
             } else {
                 prev_mlp_pending = true;
             }
+        }
+
+        // A non-final PP2 segment ends exactly where baseline fuses the
+        // pending MLP post into the NEXT visit's depth-norm (the 576-thread
+        // mega_mlp_post_next_depth_norm kernel). Unfusing into post_res plus
+        // the standalone 256-thread fused_depth_norm changes the reduction
+        // order and breaks greedy parity. Run the exact fused kernel here on
+        // the owning device, with the next segment's depth-norm inputs,
+        // writing into this engine's buffers; the orchestrator transfers the
+        // outputs along with hidden/blocks/residual.
+        if (segment_end < constants.visit_count) {
+            if (prev_mlp_pending) {
+                const last_vi: u32 = segment_end - 1;
+                const last_visit = self.schedule[last_vi];
+                const last_lw: *const weights_mod.LayerWeights = &w.layers[last_visit.physical_layer];
+                const last_mlp_abl = ablation_slice(w, true, last_vi);
+
+                const nv = self.schedule[segment_end];
+                const nl: u32 = nv.physical_layer;
+                const nlw: *const weights_mod.LayerWeights = &w.layers[nl];
+                const n_use_prior: bool = nv.is_loop and pp2.segment_initial_has_prior(segment_end);
+                const n_distinct: bool = nv.is_global or n_use_prior;
+                const n_use_half_dense: bool = (nlw.w_qrgs.kind != @intFromEnum(constants.WeightKind.bf16));
+
+                var n0: ?*const anyopaque = null;
+                var n1: ?*const anyopaque = null;
+                var n2: ?*const anyopaque = null;
+                var o0: ?[*]f32 = null;
+                var o1: ?[*]f32 = null;
+                var o2: ?[*]f32 = null;
+                var oh0: ?*anyopaque = null;
+                var oh1: ?*anyopaque = null;
+                var oh2: ?*anyopaque = null;
+                var n_out: i32 = 1;
+
+                if (!n_distinct) {
+                    n0 = nlw.attn_norm;
+                    o0 = self.attn_in[0];
+                    oh0 = if (n_use_half_dense) self.attn_in_h[0] else null;
+                    n_out = 1;
+                } else if (nv.is_global and !n_use_prior) {
+                    n0 = nlw.q_in_norm;
+                    n1 = nlw.k_in_norm;
+                    n2 = nlw.v_in_norm;
+                    o0 = self.attn_in[0];
+                    o1 = self.attn_in[1];
+                    o2 = self.attn_in[2];
+                    oh0 = if (n_use_half_dense) self.attn_in_h[0] else null;
+                    oh1 = if (n_use_half_dense) self.attn_in_h[1] else null;
+                    oh2 = if (n_use_half_dense) self.attn_in_h[2] else null;
+                    n_out = 3;
+                } else if (nv.is_global) {
+                    o0 = self.attn_in[0];
+                    o1 = self.attn_in[1];
+                    o2 = self.attn_in[2];
+                    n_out = 3;
+                } else {
+                    o0 = self.mlp_in;
+                    n_out = 1;
+                }
+
+                cuda.squid_launch_mega_mlp_post_next_depth_norm(
+                    self.moe_down,
+                    moe_slotted,
+                    last_lw.mlp_sconv_w.?,
+                    self.mlp_ring[last_vi],
+                    self.residual,
+                    self.hidden,
+                    null,
+                    null,
+                    if (nl % constants.block_layer_count == 0) self.partial else null,
+                    self.blocks,
+                    pp2.segment_initial_block_count(segment_end),
+                    w.attn_queries[nl - 1].?,
+                    n0,
+                    n1,
+                    n2,
+                    o0,
+                    o1,
+                    o2,
+                    oh0,
+                    oh1,
+                    oh2,
+                    n_out,
+                    batch_size,
+                    self.d_pos,
+                    last_mlp_abl.r,
+                    last_mlp_abl.d,
+                    last_mlp_abl.p,
+                    self.stream,
+                );
+                prev_mlp_pending = false;
+            }
+            return true;
         }
 
         // Visit 47 final MLP post + output depth attention + final norm (+ tap 3)
@@ -2316,6 +2566,11 @@ pub const Engine = struct {
             last_mlp_abl.p,
             self.stream,
         );
+
+        // Non-LM prefill chunks still execute this final post because it updates
+        // visit 47's MLP short-convolution ring for subsequent chunks.
+        self.debug_print_final_state(batch_size);
+        if (!compute_lm_head) return true;
 
         // Overlap dspark_commit on aux_stream concurrently with lm_head_argmax on stream!
         if (compute_lm_head) {
@@ -2373,6 +2628,7 @@ pub const Engine = struct {
                 self.stream,
             );
         }
+        return true;
     }
 
     fn ensure_b1_graph(self: *Engine) void {
@@ -2512,13 +2768,21 @@ fn compute_runtime_vram_bytes(
     kv_format: constants.KVFormat,
     has_dspark: bool,
     expert_groups_bytes: u64,
+    owner_device: ?u32,
 ) u64 {
     const a = constants.vram_alignment_bytes;
     var total: u64 = 0;
 
     var vi: u32 = 0;
     while (vi < constants.visit_count) : (vi += 1) {
-        const is_glob = schedule[vi].is_global;
+        const visit_info = schedule[vi];
+        const visit_owned: bool = if (owner_device) |owner|
+            pp2.device_for_layer(visit_info.physical_layer) == owner
+        else
+            true;
+        if (!visit_owned) continue;
+
+        const is_glob = visit_info.is_global;
         const cap: u32 = if (is_glob) context_tokens_max else (constants.swa_window_tokens + prefill_local_attn_sub);
         const vfmt: constants.KVFormat = if (is_glob) kv_format else .bf16;
         total += constants.kv_cache_pair_vram_bytes(cap, vfmt);

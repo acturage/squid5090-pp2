@@ -4,6 +4,7 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
+const pp2_engine_mod = @import("pp2_engine.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
@@ -47,6 +48,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var ctx: u32 = if (std.mem.eql(u8, command, "serve")) 65536 else 8192;
     var use_graphs: bool = true;
     var use_prompt_lookup: bool = true;
+    var pp2_enabled: bool = false;
     var embed_on_host: bool = false;
     var raw_prompt: bool = false;
     var raw_thinking: bool = false;
@@ -123,6 +125,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             embed_on_host = true;
         } else if (std.mem.eql(u8, arg, "--no-graph")) {
             use_graphs = false;
+        } else if (std.mem.eql(u8, arg, "--pp2")) {
+            pp2_enabled = true;
         } else if (std.mem.eql(u8, arg, "--no-prompt-lookup")) {
             use_prompt_lookup = false;
         } else if (std.mem.eql(u8, arg, "--raw")) {
@@ -222,22 +226,55 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         model_name = "inkling-2-mini-abliterated";
     }
 
-    var model_weights: weights_mod.ModelWeights = .{};
-    const load_mtp: bool = (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx") or std.mem.eql(u8, command, "serve"));
-    if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, ablation_path)) return 1;
-    defer model_weights.deinit();
+    if (pp2_enabled) {
+        if (std.mem.eql(u8, command, "serve") or std.mem.eql(u8, command, "longctx")) {
+            tiger.print_stderr("--pp2 currently supports generate and bench only\n", .{});
+            return 1;
+        }
+        if (ablation_path.len > 0) {
+            tiger.print_stderr("--pp2 does not support --ablation in the first prototype\n", .{});
+            return 1;
+        }
+        if (quant_mode != .nvfp4) {
+            tiger.print_stderr("--pp2 requires --mode nvfp4\n", .{});
+            return 1;
+        }
+        if (mtp > 0) {
+            tiger.print_stdout("[pp2] MTP disabled for the correctness prototype (requested {d})\n", .{mtp});
+            mtp = 0;
+        }
+        use_graphs = false;
+        embed_on_host = true;
+    }
 
+    var model_weights: weights_mod.ModelWeights = .{};
     var engine: engine_mod.Engine = .{};
-    engine.init(&model_weights, ctx, use_graphs, kv_format);
-    engine.spec_threshold = spec_threshold;
-    engine.use_prompt_lookup = use_prompt_lookup;
-    engine.sample_params = .{
-        .temperature = temperature,
-        .top_p = top_p,
-        .top_k = top_k,
-        .seed = if (seed != 0) seed else tiger.clock_monotonic_ns(),
-    };
-    defer engine.deinit();
+    var pp2_engine: pp2_engine_mod.PP2Engine = .{};
+
+    if (pp2_enabled) {
+        if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host)) return 1;
+    } else {
+        const load_mtp: bool = (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx") or std.mem.eql(u8, command, "serve"));
+        if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, ablation_path)) return 1;
+        engine.init(&model_weights, ctx, use_graphs, kv_format);
+        engine.spec_threshold = spec_threshold;
+        engine.use_prompt_lookup = use_prompt_lookup;
+        engine.sample_params = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = if (seed != 0) seed else tiger.clock_monotonic_ns(),
+        };
+    }
+
+    defer {
+        if (pp2_enabled) {
+            pp2_engine.deinit();
+        } else {
+            engine.deinit();
+            model_weights.deinit();
+        }
+    }
 
     if (std.mem.eql(u8, command, "serve")) {
         return server_mod.run_openai_server(&engine, &tokenizer, .{
@@ -280,7 +317,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer tiger.free_host_slice(i32, out_tokens_buf);
 
     if (std.mem.eql(u8, command, "generate")) {
-        const st = engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
+        const st = if (pp2_enabled)
+            pp2_engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
+        else
+            engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
         const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
         const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
         const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
@@ -298,7 +338,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.mem.eql(u8, command, "bench")) {
         const clamped_runs: usize = @min(@max(runs, 1), bench_runs_max);
         // 1 warmup run (also captures CUDA Graph)
-        _ = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
+        if (pp2_enabled) {
+            _ = pp2_engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
+        } else {
+            _ = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
+        }
 
         var speeds: [bench_runs_max]f64 = undefined;
         var last_acc: f64 = 0.0;
@@ -310,7 +354,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
         var r: usize = 0;
         while (r < clamped_runs) : (r += 1) {
-            const st = engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
+            const st = if (pp2_enabled)
+                pp2_engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
+            else
+                engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
             const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
             const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
             const acc: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
@@ -426,8 +473,8 @@ fn print_usage() void {
         "squid5090 — TigerStyle Zig + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n" ++
             "Usage:\n" ++
             "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n" ++
-            "  squid5090 generate <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 512] [--ctx 8192]\n" ++
-            "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--max-tokens 512] [--runs 6] [--ctx 8192]\n" ++
+            "  squid5090 generate <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 512] [--ctx 8192] [--pp2]\n" ++
+            "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--max-tokens 512] [--runs 6] [--ctx 8192] [--pp2]\n" ++
             "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++
             "  squid5090 tokenize <model_dir> --prompt TEXT [--raw]\n",
     );

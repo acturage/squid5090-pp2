@@ -90,6 +90,17 @@ pub extern "c" fn squid_cuda_memcpy_d2h_async(dst: *anyopaque, src: *const anyop
 pub extern "c" fn squid_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyopaque, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_device_sync() i32;
+pub extern "c" fn squid_cuda_set_device(device: i32) i32;
+pub extern "c" fn squid_cuda_device_can_access_peer(out: *i32, device: i32, peer: i32) i32;
+pub extern "c" fn squid_cuda_device_enable_peer_access(device: i32, peer: i32) i32;
+pub extern "c" fn squid_cuda_memcpy_peer_async(
+    dst: *anyopaque,
+    dst_device: i32,
+    src: *const anyopaque,
+    src_device: i32,
+    bytes: usize,
+    stream: ?*anyopaque,
+) i32;
 pub extern "c" fn squid_cuda_stream_create(out_stream: *?*anyopaque) i32;
 pub extern "c" fn squid_cuda_stream_destroy(stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_stream_sync(stream: ?*anyopaque) i32;
