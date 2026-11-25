@@ -302,7 +302,8 @@ const InklingStreamParser = struct {
 };
 
 pub fn run_openai_server(
-    engine: *engine_mod.Engine,
+    comptime Backend: type,
+    engine: *Backend,
     tokenizer: *const tokenizer_mod.Tokenizer,
     config: ServerConfig,
 ) u8 {
@@ -373,7 +374,7 @@ pub fn run_openai_server(
         var nodelay: i32 = 1;
         _ = tiger.setsockopt(client_fd, tiger.IPPROTO_TCP, tiger.TCP_NODELAY, @ptrCast(&nodelay), @sizeOf(i32));
 
-        handle_connection(client_fd, engine, tokenizer, &config, &buffers, &prng_state);
+        handle_connection(Backend, client_fd, engine, tokenizer, &config, &buffers, &prng_state);
         _ = tiger.close(client_fd);
     }
 
@@ -471,8 +472,9 @@ fn read_http_request(fd: i32, buffer: []u8) ?ParsedHttp {
 }
 
 fn handle_connection(
+    comptime Backend: type,
     fd: i32,
-    engine: *engine_mod.Engine,
+    engine: *Backend,
     tokenizer: *const tokenizer_mod.Tokenizer,
     config: *const ServerConfig,
     buffers: *ServerBuffers,
@@ -517,12 +519,12 @@ fn handle_connection(
     }
 
     if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
-        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+        handle_chat_completions(Backend, fd, req.body, engine, tokenizer, config, buffers, prng_state);
         return;
     }
 
     if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/completions") or std.mem.eql(u8, req.path, "/completions"))) {
-        handle_text_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+        handle_text_completions(Backend, fd, req.body, engine, tokenizer, config, buffers, prng_state);
         return;
     }
 
@@ -530,9 +532,10 @@ fn handle_connection(
 }
 
 fn handle_chat_completions(
+    comptime Backend: type,
     fd: i32,
     body: []const u8,
-    engine: *engine_mod.Engine,
+    engine: *Backend,
     tokenizer: *const tokenizer_mod.Tokenizer,
     config: *const ServerConfig,
     buffers: *ServerBuffers,
@@ -905,9 +908,10 @@ fn handle_chat_completions(
 }
 
 fn handle_text_completions(
+    comptime Backend: type,
     fd: i32,
     body: []const u8,
-    engine: *engine_mod.Engine,
+    engine: *Backend,
     tokenizer: *const tokenizer_mod.Tokenizer,
     config: *const ServerConfig,
     buffers: *ServerBuffers,

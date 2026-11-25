@@ -227,8 +227,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (pp2_enabled) {
-        if (std.mem.eql(u8, command, "serve") or std.mem.eql(u8, command, "longctx")) {
-            tiger.print_stderr("--pp2 currently supports generate and bench only\n", .{});
+        if (std.mem.eql(u8, command, "longctx")) {
+            tiger.print_stderr("--pp2 does not support longctx; use serve or generate with --ctx\n", .{});
             return 1;
         }
         if (ablation_path.len > 0) {
@@ -253,6 +253,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (pp2_enabled) {
         if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host)) return 1;
+        pp2_engine.sample_params = .{
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = if (seed != 0) seed else tiger.clock_monotonic_ns(),
+        };
     } else {
         const load_mtp: bool = (mtp > 0 or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "longctx") or std.mem.eql(u8, command, "serve"));
         if (!model_weights.load(model_directory, quant_mode, load_mtp, embed_on_host, ablation_path, null)) return 1;
@@ -277,20 +283,36 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (std.mem.eql(u8, command, "serve")) {
-        return server_mod.run_openai_server(&engine, &tokenizer, .{
-            .host = host,
-            .port = port,
-            .model_name = model_name,
-            .api_key = api_key,
-            .default_effort = effort,
-            .default_mtp = mtp,
-            .default_temperature = temperature,
-            .default_top_p = top_p,
-            .default_top_k = top_k,
-            .context_tokens_max = ctx,
-            .raw_thinking = raw_thinking,
-            .keep_history_thinking = keep_history_thinking,
-        });
+        return if (pp2_enabled)
+            server_mod.run_openai_server(pp2_engine_mod.PP2Engine, &pp2_engine, &tokenizer, .{
+                .host = host,
+                .port = port,
+                .model_name = model_name,
+                .api_key = api_key,
+                .default_effort = effort,
+                .default_mtp = 0,
+                .default_temperature = temperature,
+                .default_top_p = top_p,
+                .default_top_k = top_k,
+                .context_tokens_max = ctx,
+                .raw_thinking = raw_thinking,
+                .keep_history_thinking = keep_history_thinking,
+            })
+        else
+            server_mod.run_openai_server(engine_mod.Engine, &engine, &tokenizer, .{
+                .host = host,
+                .port = port,
+                .model_name = model_name,
+                .api_key = api_key,
+                .default_effort = effort,
+                .default_mtp = mtp,
+                .default_temperature = temperature,
+                .default_top_p = top_p,
+                .default_top_k = top_k,
+                .context_tokens_max = ctx,
+                .raw_thinking = raw_thinking,
+                .keep_history_thinking = keep_history_thinking,
+            });
     }
 
     if (std.mem.eql(u8, command, "longctx")) {
@@ -318,7 +340,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (std.mem.eql(u8, command, "generate")) {
         const st = if (pp2_enabled)
-            pp2_engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
+            pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
         else
             engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
         const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
@@ -339,7 +361,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const clamped_runs: usize = @min(@max(runs, 1), bench_runs_max);
         // 1 warmup run (also captures CUDA Graph)
         if (pp2_enabled) {
-            _ = pp2_engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
+            _ = pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
         } else {
             _ = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
         }
@@ -355,7 +377,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var r: usize = 0;
         while (r < clamped_runs) : (r += 1) {
             const st = if (pp2_enabled)
-                pp2_engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
+                pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
             else
                 engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
             const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
@@ -469,10 +491,11 @@ fn print_decoded(tok: *const tokenizer_mod.Tokenizer, tokens: []const i32) void 
 }
 
 fn print_usage() void {
-    tiger.write_fd_all(2,
+    tiger.write_fd_all(
+        2,
         "squid5090 — TigerStyle Zig + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n" ++
             "Usage:\n" ++
-            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n" ++
+            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY] [--pp2]\n" ++
             "  squid5090 generate <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 512] [--ctx 8192] [--pp2]\n" ++
             "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--max-tokens 512] [--runs 6] [--ctx 8192] [--pp2]\n" ++
             "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++

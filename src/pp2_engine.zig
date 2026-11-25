@@ -27,6 +27,7 @@ pub const PP2Engine = struct {
     release_event: ?*anyopaque = null,
     context_tokens_max: u32 = 0,
     kv_format: constants.KVFormat = .q4,
+    sample_params: engine_mod.SampleParams = .{},
     initialized: bool = false,
     h_pos: i32 = 0,
     h_token: i32 = 0,
@@ -300,7 +301,46 @@ pub const PP2Engine = struct {
         self.initialized = false;
     }
 
+    /// PP2 has no prefix-cache implementation; the OpenAI server calls this at
+    /// startup for every backend.
+    pub fn enable_prefix_cache(self: *PP2Engine) void {
+        _ = self;
+    }
+
+    /// Uniform Engine-facing wrapper used by the OpenAI server. PP2 does not
+    /// implement speculative decoding yet, so `num_drafts` is intentionally
+    /// ignored.
     pub fn generate(
+        self: *PP2Engine,
+        prompt: []const i32,
+        max_new_tokens_in: u32,
+        num_drafts_in: u32,
+        out_tokens: []i32,
+        on_token: ?engine_mod.TokenCallbackFn,
+        callback_context: ?*anyopaque,
+    ) engine_mod.GenerateStats {
+        _ = num_drafts_in;
+        return self.generate_pp2(prompt, max_new_tokens_in, out_tokens, on_token, callback_context);
+    }
+
+    /// The system-prefix hint controls the single-GPU prefix cache, which PP2
+    /// does not use. Keep the OpenAI API shape identical and report zero cached
+    /// tokens.
+    pub fn generate_with_hint(
+        self: *PP2Engine,
+        prompt: []const i32,
+        system_prefix_hint: u32,
+        max_new_tokens_in: u32,
+        num_drafts_in: u32,
+        out_tokens: []i32,
+        on_token: ?engine_mod.TokenCallbackFn,
+        callback_context: ?*anyopaque,
+    ) engine_mod.GenerateStats {
+        _ = system_prefix_hint;
+        return self.generate(prompt, max_new_tokens_in, num_drafts_in, out_tokens, on_token, callback_context);
+    }
+
+    pub fn generate_pp2(
         self: *PP2Engine,
         prompt: []const i32,
         max_new_tokens_in: u32,
@@ -326,11 +366,11 @@ pub const PP2Engine = struct {
 
         // The final GPU owns the LM head and sampling state.
         const cfg_h: cuda.CSampleConfig = .{
-            .inv_temp = 0.0,
-            .top_p = 0.95,
-            .top_k = 0,
+            .inv_temp = if (self.sample_params.temperature > 0.0) 1.0 / self.sample_params.temperature else 0.0,
+            .top_p = self.sample_params.top_p,
+            .top_k = self.sample_params.top_k,
             .pad = 0,
-            .seed = 0,
+            .seed = self.sample_params.seed,
         };
         tiger.assert_cuda(cuda.squid_cuda_set_device(1));
         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(

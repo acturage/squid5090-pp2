@@ -1,0 +1,20 @@
+[Unit]
+Description=Inkling Squid PP2 — 1M ctx split across both RTX 5060 Ti
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/iron/Projects/squid5090-pp2
+Environment=CUDA_VISIBLE_DEVICES=GPU-0a7f3caa-a00b-220d-633c-ea68bf3e1fa5,GPU-9e05417a-9d05-e76b-f98f-139cc0630b16
+Environment=LD_LIBRARY_PATH=/opt/cuda/lib
+ExecStart=/home/iron/Projects/squid5090-pp2/zig-out/bin/squid5090 serve /home/iron/models/inkling-2-mini --host 10.41.0.100 --port 8081 --model-name inkling2-squid --mode nvfp4 --kv q4 --ctx 1048576 --temp 0.0 --top-p 0.95 --top-k 0 --embed-host --effort none --pp2 --no-graph
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
