@@ -46,7 +46,7 @@ const LongctxPp2State = struct {
     path_mask: u8 = 0,
     peak_used_bytes: [2]u64 = .{ 0, 0 },
     total_bytes: [2]u64 = .{ 0, 0 },
-    /// longctx prints every chunk.
+    /// longctx prints every chunk; recall prints a progress line every 4096.
     print_chunks: bool = true,
 };
 
@@ -78,6 +78,12 @@ fn longctxPp2OnChunk(raw_context: ?*anyopaque, sample: pp2_engine_mod.PrefillChu
         state.total_bytes[device] = sample.total_bytes[device];
     }
 
+    if (!state.print_chunks) {
+        if (sample.index % 4096 == 0) {
+            tiger.print_stdout("[recall] fill progress chunk={d} tokens={d}\n", .{ sample.index, sample.cumulative });
+        }
+        return true;
+    }
     tiger.print_stdout(
         "[longctx] chunk={d} tokens={d} cumulative={d} chunk_ms={d:.3} chunk_tok_s={d:.1} vram_gpu0={d}MiB vram_gpu1={d}MiB path={s}\n",
         .{
@@ -127,6 +133,109 @@ fn longctxPathName(mask: u8) []const u8 {
     };
 }
 
+// --- recall: planted-marker retrieval verification -------------------------
+
+const recall_depths_max: usize = 16;
+const recall_marker_tokens_max: usize = 24;
+const recall_question_tokens_max: usize = 96;
+const recall_answer_bytes_max: usize = 512;
+const recall_margin_tokens: u32 = 2048;
+
+const RecallMarker = struct {
+    target_depth: u32 = 0,
+    realised_depth: u32 = 0,
+    hex: [8]u8 = .{ '0', '0', '0', '0', '0', '0', '0', '0' },
+    marker_ids: [recall_marker_tokens_max]i32 = @splat(0),
+    marker_len: u32 = 0,
+    question_ids: [recall_question_tokens_max]i32 = @splat(0),
+    question_len: u32 = 0,
+    hit: bool = false,
+    answer_bytes: [recall_answer_bytes_max]u8 = undefined,
+    answer_len: usize = 0,
+};
+
+fn recallHex8(value: u32) [8]u8 {
+    const digits = "0123456789abcdef";
+    var out: [8]u8 = undefined;
+    var v: u32 = value;
+    var i: usize = 8;
+    while (i > 0) {
+        i -= 1;
+        out[i] = digits[v & 0xf];
+        v >>= 4;
+    }
+    return out;
+}
+
+/// `--depths 1024,65536,...` -> sorted, de-duplicated ascending list.
+fn recallParseDepths(text: []const u8, out: []u32) usize {
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |piece_raw| {
+        const piece = std.mem.trim(u8, piece_raw, " \t");
+        if (piece.len == 0) continue;
+        const value = std.fmt.parseInt(u32, piece, 10) catch return 0;
+        if (value == 0) return 0;
+        if (count >= out.len) return 0;
+        out[count] = value;
+        count += 1;
+    }
+    // insertion sort + de-dupe
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        const v = out[i];
+        var j: usize = i;
+        while (j > 0 and out[j - 1] > v) : (j -= 1) out[j] = out[j - 1];
+        out[j] = v;
+    }
+    var w: usize = 1;
+    var r: usize = 1;
+    while (r < count) : (r += 1) {
+        if (out[r] != out[w - 1]) {
+            out[w] = out[r];
+            w += 1;
+        }
+    }
+    return if (count == 0) 0 else w;
+}
+
+/// First index of `needle` in `haystack`, or null.
+fn recallFindIds(haystack: []const i32, needle: []const i32) ?u32 {
+    if (needle.len == 0 or haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (haystack[i] == needle[0] and std.mem.eql(i32, haystack[i .. i + needle.len], needle)) {
+            return @intCast(i);
+        }
+    }
+    return null;
+}
+
+fn recallSanitise(dst: []u8, src: []const u8) []const u8 {
+    var n: usize = 0;
+    for (src) |byte| {
+        if (n >= dst.len) break;
+        dst[n] = if (byte >= 0x20 and byte < 0x7f and byte != '"' and byte != '\\') byte else '.';
+        n += 1;
+    }
+    return dst[0..n];
+}
+
+fn recallDecodeAnswer(tok: *const tokenizer_mod.Tokenizer, ids: []const i32, out: []u8) usize {
+    var n: usize = 0;
+    for (ids) |id| {
+        const bytes = tok.decode_token_bytes(id, true);
+        for (bytes) |byte| {
+            if (n >= out.len) return n;
+            out[n] = byte;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 3) {
@@ -152,6 +261,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var kld_ref: []const u8 = "";
     var kld_steps: u32 = 32;
     var kld_topk: u32 = 32;
+    var recall_depths: []const u8 = "";
+    var recall_markers_out: []const u8 = "recall-markers.jsonl";
+    var recall_refill: bool = false;
     if (tiger.getenv("SQUID_API_KEY")) |env_key| api_key = std.mem.span(env_key);
 
     var port: u16 = 8000;
@@ -274,6 +386,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             kld_topk = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 32;
         } else if (std.mem.eql(u8, arg, "--no-prompt-lookup")) {
             use_prompt_lookup = false;
+        } else if (std.mem.eql(u8, arg, "--depths") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            recall_depths = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--markers-out") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            recall_markers_out = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--refill")) {
+            recall_refill = true;
         } else if (std.mem.eql(u8, arg, "--raw")) {
             raw_prompt = true;
         } else if (std.mem.eql(u8, arg, "--raw-thinking")) {
@@ -321,7 +441,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
-    const need_tokenizer: bool = std.mem.eql(u8, command, "serve") or prompt_text.len > 0;
+    const need_tokenizer: bool = std.mem.eql(u8, command, "serve") or
+        std.mem.eql(u8, command, "recall") or
+        prompt_text.len > 0;
     var tokenizer: tokenizer_mod.Tokenizer = .{};
     if (need_tokenizer) {
         if (!tokenizer.load(model_directory)) return 1;
@@ -727,6 +849,419 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, command, "recall")) {
+        if (!pp2_enabled) {
+            tiger.print_stderr("recall requires --pp2 (it verifies the two-GPU KV path)\n", .{});
+            return 1;
+        }
+        if (quant_mode != .nvfp4) {
+            tiger.print_stderr("recall requires --mode nvfp4\n", .{});
+            return 1;
+        }
+        if (ctx < 4096) {
+            tiger.print_stderr("recall needs --ctx >= 4096 (got {d})\n", .{ctx});
+            return 1;
+        }
+
+        var depth_list: [recall_depths_max]u32 = undefined;
+        var depth_count: usize = 0;
+        if (recall_depths.len > 0) {
+            depth_count = recallParseDepths(recall_depths, &depth_list);
+            if (depth_count == 0) {
+                tiger.print_stderr("--depths expects a comma list like 1024,65536,262144 (all > 0, max {d})\n", .{recall_depths_max});
+                return 1;
+            }
+        } else {
+            const last_depth: u32 = if (ctx > recall_margin_tokens) ctx - recall_margin_tokens else 1024;
+            const defaults = [_]u32{ 1024, 65536, 262144, 524288, 786432, last_depth };
+            for (defaults) |d| {
+                var dup = false;
+                for (depth_list[0..depth_count]) |existing| {
+                    if (existing == d) dup = true;
+                }
+                if (!dup and depth_count < recall_depths_max) {
+                    depth_list[depth_count] = d;
+                    depth_count += 1;
+                }
+            }
+        }
+
+        // Leave room for the question and the answer: the fill is ctx-limited,
+        // and a query appended at ctx-1 could not even prefill (the same guard
+        // generate enforces). Reserving 161 tokens still leaves the 1M marker
+        // at ctx-2048 well inside the haystack.
+        const question_reserve: u32 = 96;
+        const answer_reserve: u32 = 64;
+        const reserve: u32 = question_reserve + answer_reserve + 1;
+        if (ctx < reserve + 64) {
+            tiger.print_stderr("--ctx={d} is too small for recall (need >= {d})\n", .{ ctx, reserve + 64 });
+            return 1;
+        }
+        const hay_len: u32 = ctx - reserve;
+        if (hay_len > cli_tokens_max) {
+            tiger.print_stderr(
+                "recall haystack needs {d} tokens but the CLI token buffer holds {d}; lower --ctx\n",
+                .{ hay_len, cli_tokens_max },
+            );
+            return 1;
+        }
+
+        var markers: [recall_depths_max]RecallMarker = @splat(.{});
+        var marker_count: usize = 0;
+        for (depth_list[0..depth_count]) |d| {
+            if (d == 0 or d >= hay_len or hay_len - d < 8) {
+                tiger.print_stdout("[recall] skipping depth {d}: outside a {d}-token haystack\n", .{ d, hay_len });
+                continue;
+            }
+            markers[marker_count].target_depth = d;
+            marker_count += 1;
+        }
+        if (marker_count == 0) {
+            tiger.print_stderr("[recall] no requested depth fits in a {d}-token haystack\n", .{hay_len});
+            return 1;
+        }
+
+        var scratch = tokenizer_mod.TokenizerScratch.init();
+        defer scratch.deinit();
+
+        // Markers: unique per depth, generated at build time here and written
+        // to the sidecar so the ground truth survives outside this process.
+        for (markers[0..marker_count], 0..) |*m, idx| {
+            const mixed = tiger.hash_pair_u64(0x5245434f4c4c5f31 +% @as(u64, idx) *% 0x9e3779b97f4a7c15);
+            m.hex = recallHex8(@truncate(mixed ^ (mixed >> 32)));
+            var mbuf: [96]u8 = undefined;
+            var mw = tiger.ByteWriter.init(&mbuf);
+            mw.append_fmt("\nRECALL-{d}-{s}\n", .{ m.target_depth, m.hex[0..] });
+            const marker_text = mw.slice();
+            const n = tokenizer.encode_into(marker_text, false, &scratch, m.marker_ids[0..]);
+            if (n == 0 or n >= recall_marker_tokens_max) {
+                tiger.print_stderr("[recall] marker '{s}' tokenized to {d} ids (cap {d})\n", .{ marker_text, n, recall_marker_tokens_max });
+                return 1;
+            }
+            m.marker_len = @intCast(n);
+            var decoded: [96]u8 = undefined;
+            const dn = recallDecodeAnswer(&tokenizer, m.marker_ids[0..m.marker_len], &decoded);
+            if (!std.mem.eql(u8, decoded[0..dn], marker_text)) {
+                tiger.print_stderr(
+                    "[recall] marker does not round-trip through the tokenizer: '{s}' -> '{s}'\n",
+                    .{ marker_text, decoded[0..dn] },
+                );
+                return 1;
+            }
+
+            var qbuf: [512]u8 = undefined;
+            var qw = tiger.ByteWriter.init(&qbuf);
+            qw.append_fmt("\n\nQuestion: what code is tagged RECALL-{d}? Reply with the full code only.\nAnswer:", .{m.target_depth});
+            const qn = tokenizer.encode_into(qw.slice(), false, &scratch, m.question_ids[0..]);
+            if (qn == 0 or qn >= recall_question_tokens_max) {
+                tiger.print_stderr("[recall] question for depth {d} tokenized to {d} ids (cap {d})\n", .{ m.target_depth, qn, recall_question_tokens_max });
+                return 1;
+            }
+            m.question_len = @intCast(qn);
+        }
+
+        // Token-dense filler: tokenize sentence blocks until the haystack is
+        // long enough, then splice the markers in token space so their depths
+        // are exact and the tokenizer is still doing the tokenizing.
+        const filler_ids = tiger.alloc_host_zeroed(i32, cli_tokens_max);
+        defer tiger.free_host_slice(i32, filler_ids);
+        var produced: usize = 0;
+        var record: u64 = 0;
+        var block_buf: [16384]u8 = undefined;
+        while (produced < hay_len) {
+            var bw = tiger.ByteWriter.init(&block_buf);
+            var s: u32 = 0;
+            while (s < 64) : (s += 1) {
+                bw.append_fmt(
+                    "Record {d}: the pump house was inspected on day {d} by shift {c} and reported within tolerance; readings were logged in appendix {d} section {d} and countersigned by the duty engineer before the end of the watch.\n",
+                    .{ record, record % 365, "ABCD"[@as(usize, @intCast(record % 4))], record % 97, record % 13 },
+                );
+                record += 1;
+            }
+            const take: usize = @min(@as(usize, 4096), filler_ids.len - produced);
+            if (take == 0) break;
+            const n = tokenizer.encode_into(bw.slice(), false, &scratch, filler_ids[produced .. produced + take]);
+            if (n == 0) {
+                tiger.print_stderr("[recall] filler block tokenized to zero ids\n", .{});
+                return 1;
+            }
+            produced += n;
+        }
+        if (produced < hay_len) {
+            tiger.print_stderr(
+                "[recall] filler produced only {d} tokens, need {d}; this is a bug in the haystack builder\n",
+                .{ produced, hay_len },
+            );
+            return 1;
+        }
+
+        var base_i: usize = 0;
+        var out_i: usize = 0;
+        var marker_tokens_total: u32 = 0;
+        for (markers[0..marker_count]) |*m| {
+            const insert_at: usize = @as(usize, m.target_depth - marker_tokens_total);
+            tiger.assert(insert_at >= base_i and insert_at <= produced);
+            @memcpy(prompt_ids_buf[out_i .. out_i + (insert_at - base_i)], filler_ids[base_i..insert_at]);
+            out_i += insert_at - base_i;
+            base_i = insert_at;
+            const marker_len_usize: usize = @intCast(m.marker_len);
+            @memcpy(prompt_ids_buf[out_i .. out_i + marker_len_usize], m.marker_ids[0..m.marker_len]);
+            m.realised_depth = @intCast(out_i);
+            out_i += marker_len_usize;
+            marker_tokens_total += m.marker_len;
+        }
+        const hay_len_usize: usize = @intCast(hay_len);
+        while (out_i < hay_len_usize) : (out_i += 1) {
+            prompt_ids_buf[out_i] = filler_ids[base_i];
+            base_i += 1;
+        }
+        const haystack = prompt_ids_buf[0..hay_len_usize];
+
+        // Realised depth: search the final token stream for each marker, which
+        // is what a delta would come from if padding had shifted anything.
+        for (markers[0..marker_count]) |*m| {
+            const found = recallFindIds(haystack, m.marker_ids[0..m.marker_len]) orelse {
+                tiger.print_stderr(
+                    "RECALL FAIL: marker RECALL-{d}-{s} is not present in the {d}-token haystack\n",
+                    .{ m.target_depth, m.hex[0..], hay_len },
+                );
+                return 1;
+            };
+            const delta: i64 = @as(i64, @intCast(found)) - @as(i64, @intCast(m.target_depth));
+            m.realised_depth = found;
+            if (delta != 0) {
+                tiger.print_stdout("[recall] depth {d} realised at {d} (delta {d})\n", .{ m.target_depth, found, delta });
+            }
+        }
+
+        tiger.print_stdout(
+            "[recall] haystack={d} tokens (ctx={d}) markers={d} mode={s}\n",
+            .{ hay_len, ctx, marker_count, if (recall_refill) "refill-per-query" else "fill-once+snapshot" },
+        );
+
+        // Same headroom contract as longctx: name the device before the driver
+        // does, because the arenas are one cudaMalloc per device at init.
+        var fill_dev: u32 = 0;
+        while (fill_dev < 2) : (fill_dev += 1) {
+            var free_bytes: u64 = 0;
+            var total_bytes: u64 = 0;
+            const rc = pp2_engine.queryDeviceVram(fill_dev, &free_bytes, &total_bytes);
+            if (rc != 0) {
+                tiger.print_stderr("[recall] VRAM query failed gpu={d} rc={d} at chunk=0\n", .{ fill_dev, rc });
+                return 1;
+            }
+            if (free_bytes < longctx_min_free_bytes) {
+                tiger.print_stderr(
+                    "[recall] gpu={d} has {d}MiB free at chunk=0; refusing a fill that will die mid-run (need >= {d}MiB)\n",
+                    .{ fill_dev, longctxMib(free_bytes), longctxMib(longctx_min_free_bytes) },
+                );
+                return 1;
+            }
+        }
+
+        var fill_state: LongctxPp2State = .{ .print_chunks = false };
+        var first_token: [1]i32 = .{0};
+        pp2_engine.prefill_observer = .{
+            .context = @ptrCast(&fill_state),
+            .on_chunk = longctxPp2OnChunk,
+        };
+        const fill_stats = pp2_engine.generate_pp2(haystack, 1, first_token[0..], null, null);
+        pp2_engine.prefill_observer = null;
+        if (pp2_engine.prefill_aborted) {
+            tiger.print_stderr(
+                "[recall] fill aborted at chunk={d} gpu={d} rc={d} after {d} of {d} tokens\n",
+                .{ pp2_engine.prefill_abort_chunk, pp2_engine.prefill_abort_device, pp2_engine.prefill_abort_rc, fill_state.cumulative, hay_len },
+            );
+            return 1;
+        }
+        if (fill_stats.prompt_exceeds_context) {
+            tiger.print_stderr("[recall] prompt_tokens={d} does not fit in --ctx={d}\n", .{ hay_len, ctx });
+            return 1;
+        }
+        if (fill_state.cumulative != hay_len or fill_stats.prompt_tokens != hay_len) {
+            tiger.print_stderr(
+                "RECALL FAIL: fill consumed {d} tokens (engine reports {d}) but the haystack is {d}\n",
+                .{ fill_state.cumulative, fill_stats.prompt_tokens, hay_len },
+            );
+            return 1;
+        }
+        tiger.print_stdout(
+            "[recall] fill ok: tokens={d} chunks={d} path={s} chunk_tokens={d} total_ms={d:.1} overall_tok_s={d:.2}\n",
+            .{
+                fill_state.cumulative,
+                fill_state.chunks,
+                longctxPathName(fill_state.path_mask),
+                fill_state.chunk_tokens_max,
+                fill_state.total_ms,
+                if (fill_state.total_ms > 0.0) (@as(f64, @floatFromInt(fill_state.cumulative)) * 1000.0) / fill_state.total_ms else 0.0,
+            },
+        );
+
+        // Populated KV positions: global visits must cover the whole haystack;
+        // local (sliding-window) visits hold exactly one window and report it.
+        var kv_ok = true;
+        var kv_diags: [64]engine_mod.Engine.KvVisitDiagnostic = undefined;
+        const kv_count = pp2_engine.kvDiagnostics(&kv_diags, hay_len);
+        var di: usize = 0;
+        while (di < kv_count) : (di += 1) {
+            const dg = kv_diags[di];
+            if (dg.is_global) {
+                tiger.print_stdout(
+                    "[recall-kv] gpu={d} visit={d} global populated={d}/{d} kv_cap={d}\n",
+                    .{ dg.device, dg.visit, dg.positions_written, ctx, dg.kv_cap },
+                );
+                if (dg.positions_written != hay_len or dg.kv_cap < hay_len) {
+                    tiger.print_stderr(
+                        "RECALL FAIL: gpu={d} visit={d} global KV populated {d} positions but the haystack is {d} (kv_cap={d})\n",
+                        .{ dg.device, dg.visit, dg.positions_written, hay_len, dg.kv_cap },
+                    );
+                    kv_ok = false;
+                }
+            } else {
+                const expected_live: u32 = @min(hay_len, dg.kv_cap);
+                tiger.print_stdout(
+                    "[recall-kv] gpu={d} visit={d} local populated={d}/{d} window={d} ring_head={d} live_slots={d}\n",
+                    .{ dg.device, dg.visit, dg.live_slots, ctx, dg.kv_cap, dg.ring_head, dg.live_slots },
+                );
+                if (dg.live_slots != expected_live or dg.ring_head != @mod(hay_len, dg.kv_cap)) {
+                    tiger.print_stderr(
+                        "RECALL FAIL: gpu={d} visit={d} local ring head/live mismatch (head={d} live={d}, expected head={d} live={d})\n",
+                        .{ dg.device, dg.visit, dg.ring_head, dg.live_slots, @mod(hay_len, dg.kv_cap), expected_live },
+                    );
+                    kv_ok = false;
+                }
+            }
+        }
+        if (!kv_ok) tiger.print_stderr("RECALL FAIL: KV population is short; retrieval cannot be trusted\n", .{});
+
+        var snap_raw0: ?*anyopaque = null;
+        var snap_raw1: ?*anyopaque = null;
+        var snap0: []u8 = &.{};
+        var snap1: []u8 = &.{};
+        defer {
+            if (snap_raw0) |p| tiger.free(p);
+        }
+        defer {
+            if (snap_raw1) |p| tiger.free(p);
+        }
+        if (!recall_refill) {
+            const snap_sizes = pp2_engine.snapshotBytes(hay_len);
+            const total_snap_mib = (@as(u64, snap_sizes[0]) + @as(u64, snap_sizes[1])) / longctx_mib_bytes;
+            tiger.print_stdout(
+                "[recall] snapshot host RAM: gpu0={d}MiB gpu1={d}MiB total={d}MiB\n",
+                .{ @as(u64, snap_sizes[0]) / longctx_mib_bytes, @as(u64, snap_sizes[1]) / longctx_mib_bytes, total_snap_mib },
+            );
+            snap_raw0 = tiger.calloc(1, snap_sizes[0]);
+            snap_raw1 = tiger.calloc(1, snap_sizes[1]);
+            if (snap_raw0 == null or snap_raw1 == null) {
+                tiger.print_stderr(
+                    "[recall] cannot allocate {d}MiB of host RAM for the context snapshot; re-run with --refill (one fill per depth, correct but much slower) or a smaller --ctx\n",
+                    .{total_snap_mib},
+                );
+                return 1;
+            }
+            snap0 = @as([*]u8, @ptrCast(snap_raw0.?))[0..snap_sizes[0]];
+            snap1 = @as([*]u8, @ptrCast(snap_raw1.?))[0..snap_sizes[1]];
+            pp2_engine.saveContext(snap0, snap1, hay_len);
+        }
+
+        const answer_max: u32 = @min(@max(max_tokens, 8), 64);
+        const answer_ids = tiger.alloc_host_zeroed(i32, answer_max);
+        defer tiger.free_host_slice(i32, answer_ids);
+        var refill_prompt: []i32 = &.{};
+        if (recall_refill) {
+            const buf = tiger.alloc_host_zeroed(i32, cli_tokens_max);
+            refill_prompt = buf;
+        }
+        defer {
+            if (refill_prompt.len > 0) tiger.free_host_slice(i32, refill_prompt);
+        }
+
+        pp2_engine.sample_params.temperature = 0.0;
+        pp2_engine.sample_params.top_p = 1.0;
+        pp2_engine.sample_params.top_k = 0;
+
+        const side_fd = open_truncate(recall_markers_out) orelse {
+            tiger.print_stderr("[recall] cannot write sidecar '{s}'\n", .{recall_markers_out});
+            return 1;
+        };
+        defer _ = tiger.close(side_fd);
+
+        var hits: usize = 0;
+        for (markers[0..marker_count]) |*m| {
+            var qstats: engine_mod.GenerateStats = undefined;
+            if (recall_refill) {
+                @memcpy(refill_prompt[0..hay_len_usize], haystack);
+                const q_end: usize = hay_len_usize + @as(usize, m.question_len);
+                @memcpy(refill_prompt[hay_len_usize..q_end], m.question_ids[0..m.question_len]);
+                qstats = pp2_engine.generate_pp2(refill_prompt[0..q_end], answer_max, answer_ids, null, null);
+            } else {
+                qstats = pp2_engine.generate_from_snapshot(snap0, snap1, hay_len, m.question_ids[0..m.question_len], answer_max, answer_ids);
+            }
+            if (qstats.prompt_exceeds_context or qstats.generated_tokens == 0) {
+                m.answer_len = 0;
+                m.hit = false;
+            } else {
+                m.answer_len = recallDecodeAnswer(&tokenizer, answer_ids[0..qstats.generated_tokens], &m.answer_bytes);
+                m.hit = std.mem.indexOf(u8, m.answer_bytes[0..m.answer_len], m.hex[0..]) != null;
+            }
+            if (m.hit) hits += 1;
+
+            var snippet_buf: [180]u8 = undefined;
+            const snippet = recallSanitise(&snippet_buf, m.answer_bytes[0..@min(m.answer_len, 160)]);
+            tiger.print_stdout(
+                "[recall] depth={d} realised={d} marker=RECALL-{d}-{s} hit={s} answer=\"{s}\"\n",
+                .{
+                    m.target_depth,
+                    m.realised_depth,
+                    m.target_depth,
+                    m.hex[0..],
+                    if (m.hit) "YES" else "NO",
+                    snippet,
+                },
+            );
+
+            var line_buf: [1024]u8 = undefined;
+            var lw = tiger.ByteWriter.init(&line_buf);
+            lw.append_fmt(
+                "{{\"depth\":{d},\"realised_depth\":{d},\"marker\":\"RECALL-{d}-{s}\",\"hex\":\"{s}\",\"hit\":{s},\"answer\":\"{s}\"}}\n",
+                .{ m.target_depth, m.realised_depth, m.target_depth, m.hex[0..], m.hex[0..], if (m.hit) "true" else "false", snippet },
+            );
+            tiger.write_fd_all(side_fd, lw.slice());
+        }
+
+        const all_hit = hits == marker_count;
+        tiger.print_stdout("=== RECALL SUMMARY ===\n", .{});
+        tiger.print_stdout(
+            "  layout={s} ctx={d} haystack={d} markers={d} hits={d}/{d} kv_population={s} fill={d:.1}ms path={s}\n",
+            .{
+                pp2.getLayout().name(),
+                ctx,
+                hay_len,
+                marker_count,
+                hits,
+                marker_count,
+                if (kv_ok) "ok" else "FAIL",
+                fill_state.total_ms,
+                longctxPathName(fill_state.path_mask),
+            },
+        );
+        tiger.print_stdout(
+            "{{\"recall_summary\":{{\"layout\":\"{s}\",\"ctx\":{d},\"haystack\":{d},\"markers\":{d},\"hits\":{d},\"kv_ok\":{s},\"fill_ms\":{d:.1},\"sidecar\":\"{s}\"}}}}\n",
+            .{
+                pp2.getLayout().name(),
+                ctx,
+                hay_len,
+                marker_count,
+                hits,
+                if (kv_ok) "true" else "false",
+                fill_state.total_ms,
+                recall_markers_out,
+            },
+        );
+        return if (all_hit and kv_ok) 0 else 1;
+    }
+
     const out_tokens_buf = tiger.alloc_host_zeroed(i32, @max(max_tokens, 64));
     defer tiger.free_host_slice(i32, out_tokens_buf);
 
@@ -1060,6 +1595,10 @@ fn print_usage() void {
             "      Without --pp2: decode-at-position scaling table (single GPU). With --pp2: prefill-only fill of\n" ++
             "      prompt tokens (or a synthetic filler of --ctx-1 tokens), one line + one JSON object per chunk,\n" ++
             "      then a summary with total and first/last-chunk tok/s, peak VRAM per GPU and the prefill path.\n" ++
+            "  squid5090 recall   <model_dir> --pp2 [--pp2-layout 12:12|reverse] [--ctx 1048576] [--depths 1024,65536,...] [--refill] [--markers-out PATH] [--max-tokens 24]\n" ++
+            "      Long-context retrieval check: fills a token-dense haystack with one unique RECALL-<depth>-<hex>\n" ++
+            "      marker per requested token depth, verifies each device/visit KV population, then queries every\n" ++
+            "      marker separately (greedy) and prints per-depth hit/miss plus the ground truth sidecar.\n" ++
             "  squid5090 tokenize <model_dir> --prompt TEXT [--raw]\n" ++
             "  squid5090 gpuid    <model_dir|->\n",
     );

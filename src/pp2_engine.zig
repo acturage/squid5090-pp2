@@ -844,6 +844,168 @@ pub const PP2Engine = struct {
         self.invalidate_prefix_cache();
     }
 
+    /// Bytes per device needed to snapshot the whole filled context at `tokens`
+    /// (local recurrent state + global-KV prefix), for `saveContext` /
+    /// `restoreContext`. This is host RAM, not VRAM, and equals exactly what
+    /// `Engine.prefix_checkpoint_bytes` reports.
+    pub fn snapshotBytes(self: *PP2Engine, tokens: u32) [2]usize {
+        return .{
+            self.engines[0].prefix_checkpoint_bytes(tokens),
+            self.engines[1].prefix_checkpoint_bytes(tokens),
+        };
+    }
+
+    /// Snapshot the context at `position` into host buffers. Uses the same
+    /// save path as the server's cross-GPU prefix cache: local recurrent state
+    /// plus the global-KV prefix, per device. No VRAM is allocated.
+    pub fn saveContext(self: *PP2Engine, snapshot_gpu0: []u8, snapshot_gpu1: []u8, position: u32) void {
+        tiger.assert(self.initialized and position > 0 and position <= self.context_tokens_max);
+        tiger.assert(snapshot_gpu0.len >= self.engines[0].prefix_checkpoint_bytes(position));
+        tiger.assert(snapshot_gpu1.len >= self.engines[1].prefix_checkpoint_bytes(position));
+        self.engines[0].save_prefix_checkpoint(snapshot_gpu0, position);
+        self.engines[1].save_prefix_checkpoint(snapshot_gpu1, position);
+        var device: u32 = 0;
+        while (device < pp2.device_count) : (device += 1) {
+            tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device)));
+            tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[device].stream));
+        }
+    }
+
+    /// Restore a snapshot written by `saveContext` and put both position
+    /// counters back at `position`, so the next forward starts exactly where
+    /// the snapshot was taken. This is the branch point for recall queries:
+    /// every query sees the same filled context and none of them inherit the
+    /// previous query's tokens.
+    pub fn restoreContext(self: *PP2Engine, snapshot_gpu0: []const u8, snapshot_gpu1: []const u8, position: u32) void {
+        tiger.assert(self.initialized and position > 0 and position <= self.context_tokens_max);
+        tiger.assert(snapshot_gpu0.len >= self.engines[0].prefix_checkpoint_bytes(position));
+        tiger.assert(snapshot_gpu1.len >= self.engines[1].prefix_checkpoint_bytes(position));
+        self.engines[0].restore_prefix_checkpoint(snapshot_gpu0, position);
+        self.engines[1].restore_prefix_checkpoint(snapshot_gpu1, position);
+        var device: u32 = 0;
+        while (device < pp2.device_count) : (device += 1) {
+            const eng = &self.engines[device];
+            eng.current_position = @intCast(position);
+            tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device)));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(eng.d_pos), @ptrCast(&eng.current_position), @sizeOf(i32), eng.stream));
+            tiger.assert_cuda(cuda.squid_cuda_stream_sync(eng.stream));
+        }
+    }
+
+    /// Per-visit KV-population diagnostics, GPU0's visits then GPU1's.
+    /// `position` is the prompt length the caller filled to; the engine's own
+    /// `current_position` field is not advanced by the generate loop, so it
+    /// cannot be used for this.
+    pub fn kvDiagnostics(self: *PP2Engine, out: []engine_mod.Engine.KvVisitDiagnostic, position: u32) u32 {
+        var count: u32 = 0;
+        var device: u32 = 0;
+        while (device < pp2.device_count and count < out.len) : (device += 1) {
+            count += self.engines[device].kvDiagnostics(out[count..], position);
+        }
+        return count;
+    }
+
+    /// Prefill `tokens` at `position` after restoring a context snapshot, then
+    /// decode greedily up to `max_new_tokens_in`. The intentional difference
+    /// from `generate_with_hint` is the missing `engines.reset()`: this is the
+    /// only entry point that continues an existing KV context. Used by the
+    /// `recall` verifier, never by serve/generate/bench.
+    pub fn generate_from_snapshot(
+        self: *PP2Engine,
+        snapshot_gpu0: []const u8,
+        snapshot_gpu1: []const u8,
+        position: u32,
+        tokens: []const i32,
+        max_new_tokens_in: u32,
+        out_tokens: []i32,
+    ) engine_mod.GenerateStats {
+        var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(tokens.len) };
+        tiger.assert(self.initialized and tokens.len > 0 and max_new_tokens_in > 0);
+        tiger.assert(out_tokens.len > 0);
+        const prompt_len: u32 = @intCast(tokens.len);
+        if (position + prompt_len >= self.context_tokens_max) {
+            tiger.print_stderr(
+                "[pp2] ERROR snapshot_pos={d} + question_tokens={d} >= ctx={d}: the query cannot fit after the fill\n",
+                .{ position, prompt_len, self.context_tokens_max },
+            );
+            stats.prompt_exceeds_context = true;
+            return stats;
+        }
+        const prefill_start_ns: u64 = tiger.clock_monotonic_ns();
+        self.restoreContext(snapshot_gpu0, snapshot_gpu1, position);
+
+        const cfg_h: cuda.CSampleConfig = .{
+            .inv_temp = if (self.sample_params.temperature > 0.0) 1.0 / self.sample_params.temperature else 0.0,
+            .top_p = self.sample_params.top_p,
+            .top_k = self.sample_params.top_k,
+            .pad = 0,
+            .seed = self.sample_params.seed,
+        };
+        tiger.assert_cuda(cuda.squid_cuda_set_device(1));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(
+            @ptrCast(self.engines[1].d_sample_cfg),
+            @ptrCast(&cfg_h),
+            @sizeOf(cuda.CSampleConfig),
+            self.engines[1].stream,
+        ));
+
+        var current_position: i32 = @intCast(position);
+        var first_tok: i32 = 0;
+        var pi: u32 = 0;
+        while (pi < prompt_len) {
+            const remaining: u32 = prompt_len - pi;
+            const is_final_chunk: bool = remaining <= constants.mtp_block_size_max;
+            const batch: u32 = if (is_final_chunk) remaining else constants.mtp_block_size_max;
+            self.prepare_batch_inputs(tokens[pi .. pi + batch], current_position);
+            self.run_forward(@intCast(batch), is_final_chunk);
+            if (is_final_chunk) {
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(
+                    @ptrCast(&first_tok),
+                    @ptrCast(&self.engines[1].d_next_tokens[batch - 1]),
+                    @sizeOf(i32),
+                    self.engines[1].stream,
+                ));
+                tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+            }
+            pi += batch;
+            current_position += @intCast(batch);
+        }
+        stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
+        stats.ttft_ms = stats.prefill_ms;
+
+        var max_new_tokens: u32 = max_new_tokens_in;
+        const room: u32 = self.context_tokens_max - @as(u32, @intCast(current_position));
+        if (max_new_tokens > room) max_new_tokens = room;
+        if (max_new_tokens > out_tokens.len) max_new_tokens = @intCast(out_tokens.len);
+        out_tokens[0] = first_tok;
+        stats.generated_tokens = 1;
+        stats.last_token_id = first_tok;
+        if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) return stats;
+
+        const decode_start_ns: u64 = tiger.clock_monotonic_ns();
+        var fed_tok: i32 = first_tok;
+        while (stats.generated_tokens < max_new_tokens) {
+            self.prepare_inputs(fed_tok, current_position);
+            self.run_forward(1, true);
+            var next_tok: i32 = 0;
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(
+                @ptrCast(&next_tok),
+                @ptrCast(&self.engines[1].d_next_tokens[0]),
+                @sizeOf(i32),
+                self.engines[1].stream,
+            ));
+            tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+            fed_tok = next_tok;
+            current_position += 1;
+            out_tokens[stats.generated_tokens] = next_tok;
+            stats.generated_tokens += 1;
+            stats.last_token_id = next_tok;
+            if (next_tok == constants.eos_token_id) break;
+        }
+        stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
+        return stats;
+    }
+
     /// Whole-device free/total bytes for one PP2 device, via cudaMemGetInfo.
     /// Returns the CUDA runtime status (0 == ok). Public so `longctx --pp2`
     /// can do a preflight headroom check before it fills anything.
