@@ -1368,6 +1368,10 @@ constexpr int MOE_UP_WARPS = HIDDEN / 128;         // 18 warps (576 threads)
 constexpr int MOE_DOWN_GROUPS = INTERMEDIATE / 128; // 9 column groups
 constexpr int MOE_DOWN_PAR = 2;                     // 2 experts per round
 constexpr int MOE_DOWN_WARPS = MOE_DOWN_GROUPS * MOE_DOWN_PAR; // 18 warps (576 threads)
+// grid.y of moe_up_tc_kernel: number of way-splits over the deduped expert list.
+// Fixed at TOP_K so the grid is independent of B -- at B=1 every chunk owns
+// exactly one expert, i.e. the pre-compaction (144, B*TOP_K) geometry.
+constexpr int MOE_UP_CHUNKS = TOP_K;
 
 template <int FMT> struct MoeFrag;
 template <> struct MoeFrag<0> { Nvfp4Chunk32 r0, r1; uint32_t x[16]; };
@@ -1444,8 +1448,17 @@ __device__ __forceinline__ uint64_t moe_slot_mask(int e, int lo, int hi) {
     return uint64_t(m0) | (uint64_t(m1) << 32);
 }
 
+// Grid: (2*INTERMEDIATE / MOE_TILE, MOE_UP_CHUNKS). One CTA per (output tile,
+// list chunk). The live (token,expert) list is derived once per CTA from `idx`
+// with the same 64-slot ballot dedupe moe_down_tc_kernel uses, and each CTA
+// walks chunk, chunk + MOE_UP_CHUNKS, ... over it, so the grid no longer carries
+// one CTA per (token, slot) of which ~44% return immediately at B=8.
+// The per-(token,slot) scatter and every arithmetic step are unchanged: the
+// winning entry for expert e is still the lowest slot index (first-slot-wins),
+// it still serves all tokens that routed to e through the mma's row axis, and
+// the 18-warp reduction is still summed in fixed ww=0..17 order.
 template <int FMT>
-__global__ void __launch_bounds__(MOE_UP_WARPS * 32)
+__global__ void __launch_bounds__(MOE_UP_WARPS * 32, 2)
 moe_up_tc_kernel(
     const __half* __restrict__ x_h,
     const int32_t* __restrict__ idx,
@@ -1460,65 +1473,97 @@ moe_up_tc_kernel(
     constexpr int SB = (FMT == 0) ? (K >> 4) : (K >> 5);
     __shared__ float red[MOE_UP_WARPS][32][4];
     __shared__ float tile_out[MOE_TILE][MOE_MAXM + 1];
+    __shared__ int uexp[TOP_K * MOE_MAXM];
+    __shared__ unsigned long long umask[TOP_K * MOE_MAXM];
+    __shared__ int nuniq;
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile = blockIdx.x;
-    const int slot = blockIdx.y;
+    const int chunk = blockIdx.y;
     const int nslots = M * TOP_K;
 
     pdl_wait();
     pdl_trigger();
 
-    const int lo = (lane < nslots) ? ld_dep_i32(idx + lane) : -1;
-    const int hi = (lane + 32 < nslots) ? ld_dep_i32(idx + lane + 32) : -1;
-    const int e = ld_dep_i32(idx + slot);
-    const uint64_t mask = moe_slot_mask(e, lo, hi);
-    if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
-
-    const size_t row = (size_t)e * R + tile * MOE_TILE + g;
-    const bool on = (g < M) && (((mask >> (8 * g)) & 0xffu) != 0);
-    MoeFrag<FMT> f;
-    moe_load_w<FMT, K>(f, w + row * CB, ws + row * SB, 4 * warp + t);
-    moe_load_x<FMT>(f, on ? (x_h + (size_t)g * K) : nullptr, 4 * warp + t);
-    float d[4] = {0.f, 0.f, 0.f, 0.f};
-    moe_mma_frag<FMT>(f, d);
-
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
-    __syncthreads();
-
-    if (threadIdx.x < 32) {
-        float s[4] = {0.f, 0.f, 0.f, 0.f};
-        #pragma unroll
-        for (int ww = 0; ww < MOE_UP_WARPS; ++ww) {
-            #pragma unroll
-            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+    // slot -> unique expert, in first-slot order (identical to moe_down_tc_kernel).
+    if (warp == 0) {
+        if (M == 1) {
+            // top-k cannot repeat an expert for one token, so u == slot exactly:
+            // B=1 does no ballot work at all and keeps the old 1-slot-1-expert map.
+            if (lane < TOP_K) {
+                uexp[lane] = ld_dep_i32(idx + lane);
+                umask[lane] = 1ull << lane;
+            }
+            if (lane == 0) nuniq = TOP_K;
+        } else {
+            const int lo = (lane < nslots) ? ld_dep_i32(idx + lane) : -1;
+            const int hi = (lane + 32 < nslots) ? ld_dep_i32(idx + lane + 32) : -1;
+            uint64_t remaining = (nslots == 64) ? ~0ull : ((1ull << nslots) - 1);
+            int u = 0;
+            for (; remaining; ++u) {
+                const int s = __ffsll(static_cast<long long>(remaining)) - 1;
+                const int e = __shfl_sync(0xffffffffu, s < 32 ? lo : hi, s & 31);
+                const uint64_t mask = moe_slot_mask(e, lo, hi);
+                remaining &= ~mask;
+                if (lane == 0) { uexp[u] = e; umask[u] = mask; }
+            }
+            if (lane == 0) nuniq = u;
         }
-        float es = (FMT == 0) ? wfactor[e] : 1.0f;
-        tile_out[g][2 * t]         = s[0] * es;
-        tile_out[g][2 * t + 1]     = s[1] * es;
-        tile_out[g + 8][2 * t]     = s[2] * es;
-        tile_out[g + 8][2 * t + 1] = s[3] * es;
     }
     __syncthreads();
 
-    if (threadIdx.x < (MOE_TILE / 2) * MOE_MAXM) {
-        const int p = threadIdx.x & 7;
-        const int n = threadIdx.x >> 3;
-        uint32_t kmask = (n < M) ? (uint32_t(mask >> (8 * n)) & 0xffu) : 0u;
-        if (kmask) {
-            const float gate = tile_out[2 * p][n];
-            const float up   = tile_out[2 * p + 1][n];
-            const float g_cap = fast_tanh(gate * (1.0f / GATE_SOFTCAP)) * GATE_SOFTCAP;
-            const float u_cap = fast_tanh(up * (1.0f / UP_SOFTCAP)) * UP_SOFTCAP;
-            const __half ah = __float2half((g_cap * fast_sigmoid(gate)) * u_cap);
-            while (kmask) {
-                const int k = __ffs(kmask) - 1;
-                kmask &= kmask - 1;
-                out_act_h[((size_t)n * TOP_K + k) * INTERMEDIATE + tile * (MOE_TILE / 2) + p] = ah;
+    const int U = nuniq;
+
+    #pragma unroll 1
+    for (int u = chunk; u < U; u += MOE_UP_CHUNKS) {
+        const int e = uexp[u];
+        const uint64_t mask = umask[u];
+
+        const size_t row = (size_t)e * R + tile * MOE_TILE + g;
+        const bool on = (g < M) && (((mask >> (8 * g)) & 0xffu) != 0);
+        MoeFrag<FMT> f;
+        moe_load_w<FMT, K>(f, w + row * CB, ws + row * SB, 4 * warp + t);
+        moe_load_x<FMT>(f, on ? (x_h + (size_t)g * K) : nullptr, 4 * warp + t);
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+        moe_mma_frag<FMT>(f, d);
+
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+        __syncthreads();
+
+        if (threadIdx.x < 32) {
+            float s[4] = {0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int ww = 0; ww < MOE_UP_WARPS; ++ww) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+            }
+            float es = (FMT == 0) ? wfactor[e] : 1.0f;
+            tile_out[g][2 * t]         = s[0] * es;
+            tile_out[g][2 * t + 1]     = s[1] * es;
+            tile_out[g + 8][2 * t]     = s[2] * es;
+            tile_out[g + 8][2 * t + 1] = s[3] * es;
+        }
+        __syncthreads();
+
+        if (threadIdx.x < (MOE_TILE / 2) * MOE_MAXM) {
+            const int p = threadIdx.x & 7;
+            const int n = threadIdx.x >> 3;
+            uint32_t kmask = (n < M) ? (uint32_t(mask >> (8 * n)) & 0xffu) : 0u;
+            if (kmask) {
+                const float gate = tile_out[2 * p][n];
+                const float up   = tile_out[2 * p + 1][n];
+                const float g_cap = fast_tanh(gate * (1.0f / GATE_SOFTCAP)) * GATE_SOFTCAP;
+                const float u_cap = fast_tanh(up * (1.0f / UP_SOFTCAP)) * UP_SOFTCAP;
+                const __half ah = __float2half((g_cap * fast_sigmoid(gate)) * u_cap);
+                while (kmask) {
+                    const int k = __ffs(kmask) - 1;
+                    kmask &= kmask - 1;
+                    out_act_h[((size_t)n * TOP_K + k) * INTERMEDIATE + tile * (MOE_TILE / 2) + p] = ah;
+                }
             }
         }
     }
@@ -1791,8 +1836,11 @@ void launch_build_expert_groups(
 
 void launch_moe_gate_up_h(
     const ExpertBank& w13, const __half* x_h, const int32_t* route_ids,
-    const ExpertGroups* /*groups*/, __half* out_act_h, int B, cudaStream_t stream) {
-    dim3 grid((2 * INTERMEDIATE) / MOE_TILE, B * TOP_K);
+    __half* out_act_h, int B, cudaStream_t stream) {
+    // grid.y is the *chunk* count over the device-side deduped expert list, not
+    // B*TOP_K: nothing is launched that would only early-return. B=1 keeps the
+    // historical (144, 8) shape with one expert per CTA.
+    dim3 grid((2 * INTERMEDIATE) / MOE_TILE, MOE_UP_CHUNKS);
     if (w13.is_nvfp4) {
         launch_pdl(moe_up_tc_kernel<0>, grid, MOE_UP_WARPS * 32, stream,
             x_h, route_ids, w13.data, w13.scales, w13.expert_scale, B, out_act_h);
@@ -1804,7 +1852,7 @@ void launch_moe_gate_up_h(
 
 void launch_moe_down_h(
     const ExpertBank& w2, const __half* act_h, const int32_t* route_ids, const float* route_w,
-    const ExpertGroups* /*groups*/, float* out_down, int B, cudaStream_t stream, bool /*already_zeroed*/) {
+    float* out_down, int B, cudaStream_t stream, bool /*already_zeroed*/) {
     dim3 grid(HIDDEN / MOE_TILE);
     if (w2.is_nvfp4) {
         launch_pdl(moe_down_tc_kernel<0>, grid, MOE_DOWN_WARPS * 32, stream,
