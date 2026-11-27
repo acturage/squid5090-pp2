@@ -5,6 +5,7 @@ const std = @import("std");
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
+const kld = @import("kld.zig");
 const pp2 = @import("pp2.zig");
 const pp2_engine_mod = @import("pp2_engine.zig");
 const server_mod = @import("server.zig");
@@ -39,6 +40,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var ablation_path: []const u8 = "";
     var effort: []const u8 = "none";
     var api_key: []const u8 = "";
+    var kld_out: []const u8 = "";
+    var kld_ref: []const u8 = "";
+    var kld_steps: u32 = 32;
+    var kld_topk: u32 = 32;
     if (tiger.getenv("SQUID_API_KEY")) |env_key| api_key = std.mem.span(env_key);
 
     var port: u16 = 8000;
@@ -147,6 +152,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 tiger.print_stderr("--pp2-layout expects 12:12 or reverse\n", .{});
                 return 1;
             }
+        } else if (std.mem.eql(u8, arg, "--kld-out") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            kld_out = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--kld-ref") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            kld_ref = std.mem.span(argv[arg_i]);
+        } else if (std.mem.eql(u8, arg, "--kld-steps") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            kld_steps = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 32;
+        } else if (std.mem.eql(u8, arg, "--kld-topk") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            kld_topk = std.fmt.parseInt(u32, std.mem.span(argv[arg_i]), 10) catch 32;
         } else if (std.mem.eql(u8, arg, "--no-prompt-lookup")) {
             use_prompt_lookup = false;
         } else if (std.mem.eql(u8, arg, "--raw")) {
@@ -299,6 +316,35 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         model_name = "inkling-2-mini-abliterated";
     }
 
+    const kld_steps_clamped: u32 = @min(@max(kld_steps, 1), @as(u32, kld.steps_max));
+    const kld_topk_clamped: u32 = @min(@max(kld_topk, 1), @as(u32, kld.topk_max));
+
+    if (std.mem.eql(u8, command, "kld")) {
+        // Reject the impossible forms before spending any VRAM on weights.
+        if (!pp2_enabled) {
+            tiger.print_stderr(
+                "kld requires --pp2: this fork has no single-GPU reference path (no `logits` command, and exact weights do not fit one 16 GiB card)\n",
+                .{},
+            );
+            return 1;
+        }
+        if (kld_out.len == 0 and kld_ref.len == 0) {
+            tiger.print_stderr("kld needs --kld-out PATH (record a reference) and/or --kld-ref PATH (score against one)\n", .{});
+            return 1;
+        }
+        if (kld_out.len > 0 and std.mem.eql(u8, kld_out, kld_ref)) {
+            tiger.print_stderr("kld: --kld-out and --kld-ref are the same path ('{s}')\n", .{kld_out});
+            return 1;
+        }
+        if (prompt_len < kld_steps_clamped + 1) {
+            tiger.print_stderr(
+                "kld needs at least --kld-steps+1 = {d} prompt tokens but the prompt has {d}; lower --kld-steps or pass a longer token CSV\n",
+                .{ kld_steps_clamped + 1, prompt_len },
+            );
+            return 1;
+        }
+    }
+
     if (pp2_enabled) {
         if (std.mem.eql(u8, command, "longctx")) {
             tiger.print_stderr("--pp2 does not support longctx; use serve or generate with --ctx\n", .{});
@@ -431,6 +477,105 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         );
         print_token_csv("TOKENS:", out_tokens_buf[0..st.generated_tokens]);
         if (need_tokenizer) print_decoded(&tokenizer, out_tokens_buf[0..st.generated_tokens]);
+        return 0;
+    }
+
+    if (std.mem.eql(u8, command, "kld")) {
+        const cur_steps = tiger.alloc_host_zeroed(kld.Step, kld.steps_max);
+        defer tiger.free_host_slice(kld.Step, cur_steps);
+        const ref_steps = tiger.alloc_host_zeroed(kld.Step, kld.steps_max);
+        defer tiger.free_host_slice(kld.Step, ref_steps);
+        const logits_buf = tiger.alloc_host_zeroed(f32, constants.vocab_unpadded_count);
+        defer tiger.free_host_slice(f32, logits_buf);
+
+        const got = pp2_engine.capture_kld(prompt_ids_buf[0..prompt_len], kld_steps_clamped, kld_topk_clamped, cur_steps, logits_buf);
+        tiger.assert(got == kld_steps_clamped);
+
+        tiger.print_stdout(
+            "[kld] layout={s} steps={d} topk={d} vocab={d} prompt={d} teacher-forced=on\n",
+            .{ pp2.getLayout().name(), got, kld_topk_clamped, constants.vocab_unpadded_count, prompt_len },
+        );
+
+        if (kld_out.len > 0) {
+            const fd = open_truncate(kld_out) orelse {
+                tiger.print_stderr("[kld] cannot open --kld-out '{s}' for writing\n", .{kld_out});
+                return 1;
+            };
+            _ = kld.writeRef(fd, .{
+                .topk = kld_topk_clamped,
+                .vocab = constants.vocab_unpadded_count,
+                .steps = @intCast(got),
+                .layout = pp2.getLayout().name(),
+            }, cur_steps[0..got]);
+            _ = tiger.close(fd);
+            tiger.print_stdout("[kld] wrote reference -> {s}\n", .{kld_out});
+        }
+
+        if (kld_ref.len > 0) {
+            const ref_bytes = file_size_bytes(kld_ref) orelse {
+                tiger.print_stderr("[kld] cannot open --kld-ref '{s}'\n", .{kld_ref});
+                return 1;
+            };
+            if (ref_bytes == 0 or ref_bytes > tokens_file_bytes_max) {
+                tiger.print_stderr("[kld] --kld-ref '{s}' is {d} bytes; expected 1..{d}\n", .{ kld_ref, ref_bytes, tokens_file_bytes_max });
+                return 1;
+            }
+            const ref_buf = tiger.alloc_host_zeroed(u8, ref_bytes);
+            defer tiger.free_host_slice(u8, ref_buf);
+            const loaded = read_file_into(kld_ref, ref_buf) orelse {
+                tiger.print_stderr("[kld] cannot read --kld-ref '{s}'\n", .{kld_ref});
+                return 1;
+            };
+            if (loaded.len != ref_bytes) {
+                tiger.print_stderr("[kld] --kld-ref '{s}' changed while reading\n", .{kld_ref});
+                return 1;
+            }
+            var ref_header: kld.Header = .{};
+            const ref_count = kld.parseRef(loaded, &ref_header, ref_steps) catch |err| {
+                tiger.print_stderr("[kld] --kld-ref '{s}' is not a kld reference ({s})\n", .{ kld_ref, @errorName(err) });
+                return 1;
+            };
+            if (ref_header.vocab != constants.vocab_unpadded_count) {
+                tiger.print_stderr(
+                    "[kld] --kld-ref vocab={d} but this binary's vocabulary is {d}; refusing to compare\n",
+                    .{ ref_header.vocab, constants.vocab_unpadded_count },
+                );
+                return 1;
+            }
+            if (ref_count != got) {
+                tiger.print_stderr(
+                    "[kld] --kld-ref has {d} steps, this run has {d}; rerun with --kld-steps {d}\n",
+                    .{ ref_count, got, ref_count },
+                );
+                return 1;
+            }
+            if (ref_header.topk != kld_topk_clamped) {
+                tiger.print_stdout(
+                    "[kld] note: ref topk={d} vs run topk={d}; the comparison uses each side's own top-k\n",
+                    .{ ref_header.topk, kld_topk_clamped },
+                );
+            }
+
+            const same_layout = std.mem.eql(u8, ref_header.layout, pp2.getLayout().name());
+            if (same_layout) {
+                tiger.print_stdout(
+                    "[kld] WARNING ref layout == current layout ({s}): this measures run-to-run noise, not a layout difference\n",
+                    .{ref_header.layout},
+                );
+            }
+            const kl_scratch = tiger.alloc_host_zeroed(f64, kld.steps_max);
+            defer tiger.free_host_slice(f64, kl_scratch);
+            var summary = kld.compare(ref_steps[0..ref_count], cur_steps[0..got], constants.vocab_unpadded_count, kl_scratch);
+            summary.same_layout = same_layout;
+            tiger.print_stdout(
+                "[kld] KLD(ref={s} || cur={s}) mean={d:.6} median={d:.6} p95={d:.6} max={d:.6} nats/token\n",
+                .{ ref_header.layout, pp2.getLayout().name(), summary.kld_mean, summary.kld_median, summary.kld_p95, summary.kld_max },
+            );
+            tiger.print_stdout(
+                "[kld] top-1 agreement={d}/{d} ({d:.2}%) | max mass outside both top-k sets={e:.2} | basis=PP2 layout vs PP2 layout (this fork has no BF16 reference)\n",
+                .{ summary.top1_agree, summary.steps, summary.top1_agree_pct, summary.max_tail_mass },
+            );
+        }
         return 0;
     }
 
@@ -569,6 +714,17 @@ fn file_size_bytes(path: []const u8) ?usize {
     return @intCast(end);
 }
 
+/// Create/truncate `path` for writing, or null when it cannot be opened.
+fn open_truncate(path: []const u8) ?i32 {
+    var pz: [1024]u8 = undefined;
+    if (path.len == 0 or path.len >= pz.len) return null;
+    @memcpy(pz[0..path.len], path);
+    pz[path.len] = 0;
+    const fd = tiger.open(@ptrCast(&pz), tiger.O_WRONLY | tiger.O_CREAT | tiger.O_TRUNC, @as(c_uint, 0o644));
+    if (fd < 0) return null;
+    return fd;
+}
+
 fn read_file_into(path: []const u8, buf: []u8) ?[]const u8 {
     var pz: [1024]u8 = undefined;
     if (path.len >= pz.len) return null;
@@ -618,8 +774,20 @@ fn print_usage() void {
             "Usage:\n" ++
             "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY] [--pp2]\n" ++
             "  squid5090 generate <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 512] [--ctx 8192] [--pp2]\n" ++
-            "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--max-tokens 512] [--runs 6] [--ctx 8192] [--pp2]\n" ++
+            "  squid5090 bench    <model_dir> (--prompt TEXT | --tokens CSV | --tokens-file PATH) [--mode nvfp4] [--kv auto] [--mtp 7] [--spec-threshold 0.80] [--ablation PATH] [--max-tokens 512] [--runs 6] [--ctx 8192] [--pp2]\n" ++
+            "  squid5090 kld      <model_dir> (--tokens CSV | --tokens-file PATH) --pp2 [--pp2-layout reverse|12:12] [--kld-steps 32] [--kld-topk 32] (--kld-out PATH | --kld-ref PATH | both)\n" ++
+            "      Records (--kld-out) or scores (--kld-ref) the top-k next-token distribution at every\n" ++
+            "      position of the token list, teacher-forced with the CSV's own tokens, and reports\n" ++
+            "      mean/median/p95 KLD plus top-1 agreement. NOTE: this fork cannot produce the upstream\n" ++
+            "      single-GPU BF16 reference (the `logits`/`kld` commands were dropped, and exact weights\n" ++
+            "      do not fit in one 16 GiB card), so a --kld-ref file is recorded by the same binary in\n" ++
+            "      the OTHER PP2 layout (default: record on 12:12, score on reverse). The number is\n" ++
+            "      layout-vs-layout divergence, not quantised-vs-BF16 loss. KLD is exact over the union\n" ++
+            "      of both top-k sets and treats the rest of the vocabulary as one bin whose weight is\n" ++
+            "      printed as `max mass outside both top-k sets`.\n" ++
+            "      Requires at least --kld-steps+1 prompt tokens; --ctx must exceed the token count.\n" ++
             "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++
-            "  squid5090 tokenize <model_dir> --prompt TEXT [--raw]\n",
+            "  squid5090 tokenize <model_dir> --prompt TEXT [--raw]\n" ++
+            "  squid5090 gpuid    <model_dir|->\n",
     );
 }

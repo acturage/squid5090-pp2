@@ -96,6 +96,9 @@ comptime {
 }
 
 pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_CREAT: i32 = 64;
+pub const O_TRUNC: i32 = 512;
 pub const SEEK_SET: i32 = 0;
 pub const SEEK_END: i32 = 2;
 pub const PROT_READ: i32 = 1;
@@ -123,6 +126,7 @@ pub const SIG_IGN: SignalHandler = @ptrFromInt(1);
 
 pub extern "c" fn open(pathname: [*:0]const u8, flags: i32, ...) i32;
 pub extern "c" fn close(fd: i32) i32;
+pub extern "c" fn unlink(pathname: [*:0]const u8) i32;
 pub extern "c" fn read(fd: i32, buffer: [*]u8, count: usize) isize;
 pub extern "c" fn write(fd: i32, buffer: [*]const u8, count: usize) isize;
 pub extern "c" fn lseek(fd: i32, offset: i64, whence: i32) i64;
