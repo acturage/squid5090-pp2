@@ -229,6 +229,33 @@ __global__ void dspark_rmsnorm_h_kernel(
     }
 }
 
+// Split-K geometry for the DSpark bulk (global ctx) attention.
+//
+// The ctx ring is written by dspark_store_ctx_kv_kernel at slot `pos % cap`,
+// and MTP writes MTP_MAX_DRAFTS+1 rows ahead of *d_pos that may be rejected
+// later. Those future rows occupy slots that alias history once p > cap, so
+// the readable window must stop MTP_MAX_DRAFTS slots short of the ring end;
+// otherwise the drafter silently attends to its own rejected drafts.
+//
+// The chunk is 32-aligned so every split start lands on a 16-token mma tile
+// boundary. That leaves the tail splits empty; they still publish a neutral
+// (m=-1e30, d=0) partial, and dspark_block_attn_kernel merges only the
+// `active_splits` that cover real tokens. Both kernels derive their geometry
+// from these three helpers so the producer and the consumer cannot drift apart.
+__device__ __forceinline__ int dspark_bulk_max_win(int cap) {
+    return max(0, cap - MTP_MAX_DRAFTS);
+}
+
+__device__ __forceinline__ int dspark_bulk_chunk(int total_len, int n_splits) {
+    if (total_len <= 0 || n_splits <= 0) return 32;
+    return (((total_len + n_splits - 1) / n_splits) + 31) & ~31;
+}
+
+__device__ __forceinline__ int dspark_bulk_active_splits(int total_len, int chunk, int n_splits) {
+    if (total_len <= 0 || chunk <= 0 || n_splits <= 0) return 0;
+    return min(n_splits, (total_len + chunk - 1) / chunk);
+}
+
 // 256-CTA Blackwell Tensor Core (m16n8k16) Split-K FlashDecoding for DSpark Global Layer 1!
 // Reads each global context KV token ONCE across all 24 DSpark queries (24x less BW, ~350 TFLOPS TC!).
 template <int KV_FMT>
@@ -245,12 +272,17 @@ dspark_global_attn_bulk_splitk_kernel(
     int p = *d_pos;
     if (p <= 0) return;
 
-    int first = (p > cap) ? (p - cap) : 0;
+    int first = (p > dspark_bulk_max_win(cap)) ? (p - dspark_bulk_max_win(cap)) : 0;
     int total_len = p - first;
     int split = blockIdx.y;
-    int chunk = (total_len + KV_SPLIT_K - 1) / KV_SPLIT_K;
+    int chunk = dspark_bulk_chunk(total_len, KV_SPLIT_K);
     int t_start = first + split * chunk;
     int t_end = min(p, t_start + chunk);
+    // Deliberately NOT an early return. A 32-aligned chunk leaves the tail
+    // splits empty, and run_tc_bulk_splitk's `t_start >= t_end` path publishes
+    // m = -1e30 / d = 0 for them — the only way a skipped split is guaranteed
+    // not to leave a previous launch's partials in split_buf. The consumer then
+    // merges exactly `active_splits` entries, so both bounds are safe.
 
     constexpr int QKV_STRIDE = Q_DIM + 2 * KV_DIM;
     run_tc_bulk_splitk<KV_FMT, 24, QKV_STRIDE, 128>(
@@ -279,8 +311,23 @@ dspark_block_attn_kernel(
     constexpr int QKV_STRIDE = Q_DIM + 2 * KV_DIM;
 
     int p = *d_pos;
+    // Local (window > 0) layers scan the BF16 SWA ctx inline. Clamp the window
+    // to `cap - MTP_MAX_DRAFTS` for the same ring-aliasing reason as the global
+    // Split-K kernel: draft rows written at p..p+MTP_MAX_DRAFTS share history
+    // slots when cap == window. The allocation already gives
+    // swa_window_tokens + mtp_block_size_max slots, so this clamp is a no-op
+    // in practice and becomes load-bearing the moment that slack is dropped.
+    const int win_read = (window > 0) ? max(0, min(window, cap - MTP_MAX_DRAFTS)) : 0;
     bool has_bulk = (window == 0 && split_buf != nullptr && p > 0);
-    int first = (window > 0 && p > window) ? (p - window) : 0;
+    int first = (win_read > 0 && p > win_read) ? (p - win_read) : 0;
+
+    // Same geometry the Split-K producer used, so the merge covers exactly the
+    // partials that were written. Splits past `active_splits` early-return and
+    // leave stale split_buf contents, which must NOT be summed.
+    const int bulk_max_win = dspark_bulk_max_win(cap);
+    const int bulk_total = (p > bulk_max_win) ? bulk_max_win : p;
+    const int bulk_chunk = dspark_bulk_chunk(bulk_total, KV_SPLIT_K);
+    const int active_splits = has_bulk ? dspark_bulk_active_splits(bulk_total, bulk_chunk, KV_SPLIT_K) : 0;
 
     int d_off = lane * 4;
     const float* qp = qkv + (size_t)r * QKV_STRIDE + h * HEAD_DIM;
@@ -347,8 +394,7 @@ dspark_block_attn_kernel(
         const float* s_d_in = split_buf + SPLIT_D_OFF;
         const float* s_o_in = split_buf + SPLIT_O_OFF;
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < active_splits; ++s) {
                 g_m = fmaxf(g_m, s_m_in[base_hr + s]);
             }
         }
@@ -363,8 +409,7 @@ dspark_block_attn_kernel(
             }
         }
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < active_splits; ++s) {
                 float sd = s_d_in[base_hr + s];
                 if (sd > 0.0f) {
                     float sc = __expf(s_m_in[base_hr + s] - g_m);

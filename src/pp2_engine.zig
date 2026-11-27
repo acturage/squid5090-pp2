@@ -7,8 +7,20 @@
 // Every visit's KV cache and short-convolution rings stay on the device that
 // executes that visit. Only small recurrent activation state crosses PCIe at
 // the ownership transitions. In the reverse layout the whole 36-visit repeated
-// block is GPU0-local and can be replayed as one CUDA graph. MTP is
-// intentionally disabled in this prototype.
+// block is GPU0-local and can be replayed as one CUDA graph.
+//
+// MTP (DSpark drafter): the machinery is present and correct-by-construction,
+// but the CLI still forces --mtp 0 (main.zig) because the verify path, the
+// per-width segment graphs and the rejection sampler are not ported yet. The
+// drafter, when enabled, lives entirely on GPU1 (embed / unembed / final_norm
+// are GPU1-only, and tap 0 + tap 3 are produced there).
+//
+// Verify width is FIXED per engine build (PP2Engine.num_drafts) and selected on
+// the host by choosing which pre-captured graph pair to launch. Do not port the
+// single-GPU adaptive {2,4,8} cudaGraphCondTypeSwitch here: it lives inside one
+// device's graph, while in PP2 the width re-shapes GPU0's 36-visit segment on a
+// different device. Running always-B=8 and discarding rows would instead waste
+// 4 of 8 rows on the device that already owns 36 of the 48 visits.
 
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
@@ -43,6 +55,12 @@ pub const PP2Engine = struct {
     context_tokens_max: u32 = 0,
     kv_format: constants.KVFormat = .q4,
     use_graphs: bool = false,
+    /// Non-zero only when the caller asked for speculative decoding AND the
+    /// drafter was loaded. Everything MTP-related in this engine is gated on
+    /// this field, so `--mtp 0` (the default, and the only value the CLI
+    /// currently lets through) leaves every kernel launch byte-for-byte
+    /// unchanged.
+    num_drafts: u32 = 0,
     sample_params: engine_mod.SampleParams = .{},
     initialized: bool = false,
     h_pos: i32 = 0,
@@ -62,20 +80,30 @@ pub const PP2Engine = struct {
         kv_format: constants.KVFormat,
         embed_on_host: bool,
         use_graphs: bool,
+        mtp_drafts: u32,
     ) bool {
         tiger.assert(context_tokens_max >= 64);
         tiger.assert(quant_mode == .nvfp4);
         self.context_tokens_max = context_tokens_max;
         self.kv_format = kv_format;
         self.use_graphs = use_graphs;
+        self.num_drafts = @min(mtp_drafts, constants.mtp_draft_count_max);
 
         var device: u32 = 0;
         while (device < pp2.device_count) : (device += 1) {
             tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device)));
-            if (!self.weights[device].load(model_directory, quant_mode, false, embed_on_host, "", device)) {
+            // The drafter lives with the LM head: embed, unembed/final_norm and
+            // (when the draft vocab is not pruned) unembed_draft all belong to
+            // GPU1. Requesting the drafter on GPU0 would need a second copy of
+            // the embedding plus a second tap transfer direction, so it is not
+            // an option here. With --mtp 0 this argument stays false and the
+            // weight set, VRAM footprint and kernel stream are unchanged.
+            const load_mtp: bool = self.num_drafts > 0 and pp2.owns_lm_head(device);
+            if (!self.weights[device].load(model_directory, quant_mode, load_mtp, embed_on_host, "", device)) {
                 tiger.print_stderr("[pp2] Failed to load weights on GPU{d}\n", .{device});
                 return false;
             }
+            tiger.assert(!load_mtp or device == 1);
             self.engines[device].init_owned(
                 &self.weights[device],
                 context_tokens_max,
@@ -88,6 +116,17 @@ pub const PP2Engine = struct {
 
         if (tiger.getenv("SQUID_PP2_VERIFY_WEIGHTS") != null) self.verify_weight_scales();
         if (tiger.getenv("SQUID_PP2_VERIFY_WEIGHT_BYTES") != null) self.verify_weight_bytes();
+
+        // A missing/unloadable mtp.safetensors must not leave the engine
+        // "MTP-enabled" with null drafter buffers; drop to plain decode with a
+        // message instead (audit a1-mtp Q2 trap).
+        if (self.num_drafts > 0 and !self.engines[1].drafter_ready()) {
+            tiger.print_stderr(
+                "[pp2] DSpark drafter requested but not resident on GPU1 (mtp.safetensors missing?); MTP disabled\n",
+                .{},
+            );
+            self.num_drafts = 0;
+        }
 
         var can01: i32 = 0;
         var can10: i32 = 0;
@@ -120,8 +159,14 @@ pub const PP2Engine = struct {
 
         self.initialized = true;
         tiger.print_stdout(
-            "[pp2] devices=0,1 layout={s} ctx={d} kv={s} mtp=off graphs={s}\n",
-            .{ pp2.getLayout().name(), context_tokens_max, kv_format.name(), if (use_graphs) "on" else "off" },
+            "[pp2] devices=0,1 layout={s} ctx={d} kv={s} mtp={s} graphs={s}\n",
+            .{
+                pp2.getLayout().name(),
+                context_tokens_max,
+                kv_format.name(),
+                if (self.num_drafts > 0) "drafter-fed" else "off",
+                if (use_graphs) "on" else "off",
+            },
         );
         return true;
     }
@@ -424,7 +469,7 @@ pub const PP2Engine = struct {
         on_token: ?engine_mod.TokenCallbackFn,
         callback_context: ?*anyopaque,
     ) engine_mod.GenerateStats {
-        return self.generate_with_hint(prompt, 0, max_new_tokens_in, 0, out_tokens, on_token, callback_context);
+        return self.generate_with_hint(prompt, 0, max_new_tokens_in, self.num_drafts, out_tokens, on_token, callback_context);
     }
 
     pub fn generate_with_hint(
@@ -437,7 +482,16 @@ pub const PP2Engine = struct {
         on_token: ?engine_mod.TokenCallbackFn,
         callback_context: ?*anyopaque,
     ) engine_mod.GenerateStats {
-        _ = num_drafts_in;
+        // The verify path itself is not wired in PP2 yet (audit a1-mtp C1/C4),
+        // so a per-request width cannot change the token stream. Warn when a
+        // request disagrees with the engine's fixed width instead of silently
+        // ignoring it — but never panic on it: this runs per request.
+        if (num_drafts_in != self.num_drafts) {
+            tiger.print_stderr(
+                "[pp2] request asked for {d} drafts but this engine was initialised with {d}; MTP width is fixed at build time\n",
+                .{ num_drafts_in, self.num_drafts },
+            );
+        }
         var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         tiger.assert(self.initialized);
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
@@ -640,6 +694,11 @@ pub const PP2Engine = struct {
 
     fn run_forward(self: *PP2Engine, batch_size: i32, compute_lm_head: bool) void {
         const ranges = pp2.segment_ranges(&self.engines[0].schedule);
+        // Feed the drafter on every forward once it is enabled. This has to be
+        // decoupled from the LM head: PP2 prefills in <=8-token chunks and only
+        // the final chunk carries the LM head, so tying the commit to it leaves
+        // the drafter's ctx ring holding one row per prefill (audit a1-mtp Q3.3).
+        const mtp: bool = self.num_drafts > 0 and self.engines[1].drafter_ready();
         var ri: usize = 0;
         while (ri < ranges.len) : (ri += 1) {
             const range = ranges.items[ri];
@@ -650,18 +709,28 @@ pub const PP2Engine = struct {
             // The reverse 6/12/6 middle segment is entirely device-local and
             // has fixed B=1 decode shapes. Replay it as one graph; prefill
             // batches still use the ordinary per-visit path.
+            //
+            // Never take this branch while MTP is on: the captured graph was
+            // recorded with capture_taps=false, so its 36 visits would neither
+            // write taps 1/2 nor arm the drafter (re-capturing per verify width
+            // is audit a1-mtp C5, not done yet).
             const graph_segment = self.use_graphs and batch_size == 1 and
+                !mtp and
                 pp2.getLayout() == .middle12_reverse and
                 range.device == 0 and range.begin == 6 and range.end == 42;
             if (graph_segment) {
-                eng.ensure_segment_graph(range.begin, range.end);
+                eng.ensure_segment_graph(range.begin, range.end, false);
                 eng.launch_segment_graph();
             } else {
+                // Every segment captures its own taps (visit 5 on GPU1, visits
+                // 23/41 on GPU0); only the last segment runs the commit, because
+                // that is the one holding tap 3 and the drafter's buffers.
                 _ = eng.record_segment(
                     batch_size,
                     range.begin,
                     range.end,
-                    false,
+                    mtp,
+                    mtp and is_last_range,
                     compute_lm_head and is_last_range,
                 );
             }
@@ -698,6 +767,9 @@ pub const PP2Engine = struct {
         const state_bytes: usize = batch * constants.hidden_dim * 4;
         const half_bytes: usize = batch * constants.hidden_dim * 2;
         const block_bytes: usize = batch * 4 * constants.hidden_dim * 4;
+        // Only meaningful when the receiving engine can actually be fed; a
+        // drafter-less GPU1 must not be sent tap rows it will never read.
+        const mtp: bool = self.num_drafts > 0 and dst.drafter_ready();
 
         const event: ?*anyopaque = self.transition_events[transition_index];
         // Peer copies ride the SOURCE stream, ordered after the segment-end
@@ -717,6 +789,31 @@ pub const PP2Engine = struct {
         if (src_device == 0) {
             self.peer_copy(dst.saved, src.saved, state_bytes, dst_device, src_device, stream);
             self.peer_copy(dst.prior_last, src.prior_last, state_bytes, dst_device, src_device, stream);
+        }
+        // MTP taps, and the only transfer path for them.
+        //
+        // Where each of the four taps is produced:
+        //   tap 0 — visit 5 (physical layer 5, GPU1): engine.zig:2259-2261,
+        //           pre_tap_out of squid_launch_mega_mlp_post_next_depth_norm
+        //           runs inside segment 0, i.e. already on GPU1.
+        //   tap 1 — visit 23 (physical layer 11, GPU0): engine.zig:2262-2263.
+        //   tap 2 — visit 41 (physical layer 17, GPU0): engine.zig:2264-2265.
+        //   tap 3 — post-final_norm end of model, GPU1: engine.zig:2721.
+        // Both GPU0 taps are written before visit 42 begins, so they ride the
+        // existing GPU0->GPU1 transition that is already event-ordered after
+        // this segment: ONE contiguous copy of taps[1..2] (2*B*HIDDEN*4 bytes
+        // = 36,864 B at B=2, 147,456 B at B=8), no second transfer path and no
+        // extra synchronisation. Source and destination share the
+        // [4, B, HIDDEN] layout, so this lands straight into dst.taps + 1 row.
+        if (mtp and src_device == 0 and next_begin == 42) {
+            self.peer_copy(
+                dst.taps + batch * constants.hidden_dim,
+                src.taps + batch * constants.hidden_dim,
+                2 * state_bytes,
+                dst_device,
+                src_device,
+                stream,
+            );
         }
         self.peer_copy(dst.blocks, src.blocks, block_bytes, dst_device, src_device, stream);
         self.peer_copy(dst.residual, src.residual, state_bytes, dst_device, src_device, stream);
