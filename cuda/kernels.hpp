@@ -92,7 +92,6 @@ void launch_moe_gate_up_h(
     const ExpertBank& w13,
     const __half* x_h,         // [B, HIDDEN]
     const int32_t* route_ids,  // [B, TOP_K]
-    const ExpertGroups* groups,// unused (the list is built in-kernel from route_ids)
     __half* out_act_h,         // [B, TOP_K, INTERMEDIATE]
     int B,
     cudaStream_t stream);
@@ -103,7 +102,6 @@ void launch_moe_down_h(
     const __half* act_h,       // [B, TOP_K, INTERMEDIATE]
     const int32_t* route_ids,  // [B, TOP_K]
     const float* route_w,      // [B, TOP_K]
-    const ExpertGroups* groups,// used when B > 1
     float* out_down,           // [B, HIDDEN]
     int B,
     cudaStream_t stream,

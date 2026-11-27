@@ -2,14 +2,16 @@
 // grid against the token-at-a-time path, bit for bit, without a reference binary.
 //
 // COMPILE (allowed on iron while the GPUs are held; nvcc is CPU work):
-//   /opt/cuda/bin/nvcc -arch=sm_120a -O3 -std=c++17 -I cuda tools/moe_parity.cu \
-//       -o /tmp/moe_parity
+//   /opt/cuda/bin/nvcc -gencode arch=compute_120a,code=sm_120a -O3 -std=c++17
+//       -I cuda tools/moe_parity.cu -o /tmp/moe_parity
+//   (note: -arch=sm_120a silently targets compute_120, where ptxas rejects
+//    cvt.f16x2.e2m1x2 — the -gencode form is required.)
 // RUN (only when the cards are free — this allocates ~0.6 GB and launches):
 //   /tmp/moe_parity
 //
-// What it proves, all by memcmp of float/half bits:
-//   1. batch independence / dedupe safety: for every B in 2..8, the B-row
-//      out_down must equal, bit for bit, the concatenation of B single-token
+// What it proves, all by memcmp of raw bits:
+//   1. batch independence / dedupe safety: at B=MAX_VERIFY_B (8) the batch
+//      out_down must equal, bit for bit, the concatenation of 8 single-token
 //      (B=1) runs of the same token with the same routing. The batch path takes
 //      the deduped expert list (U <= 64 unique entries, shared weight reads);
 //      the B=1 path takes the trivial u==slot list. Equal bits means the
@@ -150,11 +152,11 @@ int main() {
     cudaStream_t s = nullptr;
 
     // ---- B = MAX_VERIFY_B, run twice (determinism) ----
-    launch_moe_gate_up_h(w13, dx, dids, nullptr, static_cast<__half*>(bact.p), MAX_VERIFY_B, s);
-    launch_moe_down_h(w2, static_cast<const __half*>(bact.p), dids, dwts, nullptr,
+    launch_moe_gate_up_h(w13, dx, dids, static_cast<__half*>(bact.p), MAX_VERIFY_B, s);
+    launch_moe_down_h(w2, static_cast<const __half*>(bact.p), dids, dwts,
                       static_cast<float*>(bdn.p), MAX_VERIFY_B, s, true);
-    launch_moe_gate_up_h(w13, dx, dids, nullptr, static_cast<__half*>(bact.p), MAX_VERIFY_B, s);
-    launch_moe_down_h(w2, static_cast<const __half*>(bact.p), dids, dwts, nullptr,
+    launch_moe_gate_up_h(w13, dx, dids, static_cast<__half*>(bact.p), MAX_VERIFY_B, s);
+    launch_moe_down_h(w2, static_cast<const __half*>(bact.p), dids, dwts,
                       static_cast<float*>(bdn2.p), MAX_VERIFY_B, s, true);
     if (cudaDeviceSynchronize() != cudaSuccess) { printf("FATAL kernel error: %s\n", cudaGetErrorString(cudaGetLastError())); return 2; }
     cudaMemcpy(h_act_b.data(), bact.p, nact * 2, cudaMemcpyDeviceToHost);
@@ -165,10 +167,10 @@ int main() {
     // ---- per-token B = 1 reference ----
     for (int t = 0; t < MAX_VERIFY_B; ++t) {
         const int M = 1;
-        launch_moe_gate_up_h(w13, dx + size_t(t) * HIDDEN, dids + t * TOP_K, nullptr,
+        launch_moe_gate_up_h(w13, dx + size_t(t) * HIDDEN, dids + t * TOP_K,
                              static_cast<__half*>(bact1.p), M, s);
         launch_moe_down_h(w2, static_cast<const __half*>(bact1.p), dids + t * TOP_K,
-                          dwts + t * TOP_K, nullptr, static_cast<float*>(bdn1.p), M, s, true);
+                          dwts + t * TOP_K, static_cast<float*>(bdn1.p), M, s, true);
         if (cudaDeviceSynchronize() != cudaSuccess) { printf("FATAL kernel error (t=%d): %s\n", t, cudaGetErrorString(cudaGetLastError())); return 2; }
         cudaMemcpy(h_act_1.data(), bact1.p, TOP_K * INTERMEDIATE * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(h_dn_1.data(), bdn1.p, HIDDEN * 4, cudaMemcpyDeviceToHost);

@@ -1819,7 +1819,7 @@ void launch_build_expert_groups(
 
 void launch_moe_gate_up_h(
     const ExpertBank& w13, const __half* x_h, const int32_t* route_ids,
-    const ExpertGroups* /*groups*/, __half* out_act_h, int B, cudaStream_t stream) {
+    __half* out_act_h, int B, cudaStream_t stream) {
     // grid.y is the *chunk* count over the device-side deduped expert list, not
     // B*TOP_K: nothing is launched that would only early-return. B=1 keeps the
     // historical (144, 8) shape with one expert per CTA.
@@ -1835,7 +1835,7 @@ void launch_moe_gate_up_h(
 
 void launch_moe_down_h(
     const ExpertBank& w2, const __half* act_h, const int32_t* route_ids, const float* route_w,
-    const ExpertGroups* /*groups*/, float* out_down, int B, cudaStream_t stream, bool /*already_zeroed*/) {
+    float* out_down, int B, cudaStream_t stream, bool /*already_zeroed*/) {
     dim3 grid(HIDDEN / MOE_TILE);
     if (w2.is_nvfp4) {
         launch_pdl(moe_down_tc_kernel<0>, grid, MOE_DOWN_WARPS * 32, stream,
