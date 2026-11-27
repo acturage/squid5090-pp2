@@ -19,6 +19,114 @@ const cli_tokens_max: usize = 1_048_576;
 /// this only stops absurd inputs; the buffer itself is sized from the file.
 const tokens_file_bytes_max: usize = 64 * 1024 * 1024;
 
+// --- longctx --pp2: per-chunk fill telemetry -------------------------------
+//
+// PP2 has no synthetic "decode at position N" benchmark: what a long-context
+// fill costs depends on the accumulated KV, so the only meaningful measurement
+// is a real prefill of the token stream. `longctx --pp2` therefore drives the
+// production prefill loop (PP2Engine.generate_with_hint with max_new_tokens=1,
+// which stops after the first token) and reports every chunk through this
+// observer. The observer only logs; it never touches the prefill kernels.
+
+const longctx_mib_bytes: u64 = 1024 * 1024;
+/// Refuse to start a fill when a card has less than this free at chunk 0: the
+/// per-device arenas are one cudaMalloc at init, so a fill that starts with no
+/// headroom is the run that dies inside the driver instead of at a chunk line.
+const longctx_min_free_bytes: u64 = 32 * 1024 * 1024;
+
+const LongctxPp2State = struct {
+    chunks: u32 = 0,
+    cumulative: u32 = 0,
+    total_ms: f64 = 0.0,
+    first_tok_s: f64 = 0.0,
+    last_tok_s: f64 = 0.0,
+    chunk_tokens_min: u32 = std.math.maxInt(u32),
+    chunk_tokens_max: u32 = 0,
+    /// bit 0: per-8 chunk observed, bit 1: batched chunk observed.
+    path_mask: u8 = 0,
+    peak_used_bytes: [2]u64 = .{ 0, 0 },
+    total_bytes: [2]u64 = .{ 0, 0 },
+    /// longctx prints every chunk.
+    print_chunks: bool = true,
+};
+
+fn longctxMib(bytes: u64) u64 {
+    return bytes / longctx_mib_bytes;
+}
+
+fn longctxPp2OnChunk(raw_context: ?*anyopaque, sample: pp2_engine_mod.PrefillChunkSample) bool {
+    const state: *LongctxPp2State = @ptrCast(@alignCast(raw_context.?));
+    const tok_s: f64 = if (sample.chunk_ms > 0.0)
+        (@as(f64, @floatFromInt(sample.tokens)) * 1000.0) / sample.chunk_ms
+    else
+        0.0;
+
+    if (state.chunks == 0) state.first_tok_s = tok_s;
+    state.last_tok_s = tok_s;
+    state.chunks += 1;
+    state.cumulative = sample.cumulative;
+    state.total_ms += sample.chunk_ms;
+    state.chunk_tokens_min = @min(state.chunk_tokens_min, sample.tokens);
+    state.chunk_tokens_max = @max(state.chunk_tokens_max, sample.tokens);
+    switch (sample.path) {
+        .per_eight => state.path_mask |= 1,
+        .batched => state.path_mask |= 2,
+    }
+    var device: u32 = 0;
+    while (device < 2) : (device += 1) {
+        state.peak_used_bytes[device] = @max(state.peak_used_bytes[device], sample.used_bytes[device]);
+        state.total_bytes[device] = sample.total_bytes[device];
+    }
+
+    tiger.print_stdout(
+        "[longctx] chunk={d} tokens={d} cumulative={d} chunk_ms={d:.3} chunk_tok_s={d:.1} vram_gpu0={d}MiB vram_gpu1={d}MiB path={s}\n",
+        .{
+            sample.index,
+            sample.tokens,
+            sample.cumulative,
+            sample.chunk_ms,
+            tok_s,
+            longctxMib(sample.used_bytes[0]),
+            longctxMib(sample.used_bytes[1]),
+            pp2_engine_mod.prefillPathName(sample.path),
+        },
+    );
+    // Machine-readable twin of the line above, same run, always on.
+    tiger.print_stdout(
+        "{{\"chunk\":{d},\"tokens\":{d},\"cumulative\":{d},\"ms\":{d:.3},\"tok_s\":{d:.2},\"vram_mib\":[{d},{d}],\"path\":\"{s}\"}}\n",
+        .{
+            sample.index,
+            sample.tokens,
+            sample.cumulative,
+            sample.chunk_ms,
+            tok_s,
+            longctxMib(sample.used_bytes[0]),
+            longctxMib(sample.used_bytes[1]),
+            pp2_engine_mod.prefillPathName(sample.path),
+        },
+    );
+    return true;
+}
+
+/// Deterministic filler for a synthetic fill. Ids stay well inside the padded
+/// vocabulary (200,058), so the tokenizer is not needed and every id is legal;
+/// the cycle of 997 keeps the MoE routing from collapsing to one expert.
+fn longctxFillSynthetic(ids: []i32, count: usize) void {
+    tiger.assert(count <= ids.len);
+    for (ids[0..count], 0..) |*id, i| {
+        id.* = 1000 + @as(i32, @intCast(i % 997));
+    }
+}
+
+fn longctxPathName(mask: u8) []const u8 {
+    return switch (mask) {
+        1 => "per-8",
+        2 => "batched",
+        3 => "mixed",
+        else => "none",
+    };
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 3) {
@@ -346,10 +454,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (pp2_enabled) {
-        if (std.mem.eql(u8, command, "longctx")) {
-            tiger.print_stderr("--pp2 does not support longctx; use serve or generate with --ctx\n", .{});
-            return 1;
-        }
         if (ablation_path.len > 0) {
             tiger.print_stderr("--pp2 does not support --ablation in the first prototype\n", .{});
             return 1;
@@ -443,6 +547,167 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
 
     if (std.mem.eql(u8, command, "longctx")) {
+        if (pp2_enabled) {
+            // Real fill, chunk by chunk. No prompt given -> synthesize one that
+            // exactly fills --ctx, so `--ctx 1048576` measures a 1M prefill
+            // instead of extrapolating from 8k.
+            if (prompt_text.len == 0 and !has_tokens_arg) {
+                if (ctx < 2) {
+                    tiger.print_stderr("[longctx] --ctx={d} leaves no room for a prompt (need ctx >= 2)\n", .{ctx});
+                    return 1;
+                }
+                const wanted: u64 = @as(u64, ctx) - 1;
+                if (wanted > cli_tokens_max) {
+                    tiger.print_stderr(
+                        "[longctx] --ctx={d} needs {d} filler tokens but the CLI token buffer holds {d}; raise the buffer or lower --ctx\n",
+                        .{ ctx, wanted, cli_tokens_max },
+                    );
+                    return 1;
+                }
+                prompt_len = @intCast(wanted);
+                longctxFillSynthetic(prompt_ids_buf, prompt_len);
+                tiger.print_stdout(
+                    "[longctx] synthetic prompt: {d} filler tokens (no --prompt/--tokens/--tokens-file)\n",
+                    .{prompt_len},
+                );
+            }
+            if (prompt_len == 0) {
+                tiger.print_stderr("[longctx] prompt is empty; pass --prompt, --tokens or --tokens-file\n", .{});
+                return 1;
+            }
+            // Same contract as the generate path: a prompt that fills the ring
+            // cannot prefill, and returning zeroed stats would read as a pass.
+            if (prompt_len >= ctx) {
+                tiger.print_stderr(
+                    "[longctx] prompt_tokens={d} does not fit in --ctx={d}; prefill needs prompt_tokens < ctx\n",
+                    .{ prompt_len, ctx },
+                );
+                return 1;
+            }
+
+            var headroom_ok: bool = true;
+            var dev: u32 = 0;
+            while (dev < 2) : (dev += 1) {
+                var free_bytes: u64 = 0;
+                var total_bytes: u64 = 0;
+                const rc = pp2_engine.queryDeviceVram(dev, &free_bytes, &total_bytes);
+                if (rc != 0) {
+                    tiger.print_stderr(
+                        "[longctx] VRAM query failed gpu={d} rc={d} at chunk=0; refusing to start the fill\n",
+                        .{ dev, rc },
+                    );
+                    return 1;
+                }
+                tiger.print_stdout(
+                    "[longctx] preflight gpu={d} free={d}MiB total={d}MiB\n",
+                    .{ dev, longctxMib(free_bytes), longctxMib(total_bytes) },
+                );
+                if (free_bytes < longctx_min_free_bytes) {
+                    tiger.print_stderr(
+                        "[longctx] gpu={d} has {d}MiB free at chunk=0; a fill starting there would fail mid-run (need >= {d}MiB)\n",
+                        .{ dev, longctxMib(free_bytes), longctxMib(longctx_min_free_bytes) },
+                    );
+                    headroom_ok = false;
+                }
+            }
+            if (!headroom_ok) return 1;
+
+            var state: LongctxPp2State = .{};
+            var first_token: [1]i32 = .{0};
+            pp2_engine.prefill_observer = .{
+                .context = @ptrCast(&state),
+                .on_chunk = longctxPp2OnChunk,
+            };
+            // max_new_tokens=1: prefill runs in full, then generate_with_hint
+            // returns before the decode loop, so nothing but prefill is timed.
+            const stats = pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], 1, first_token[0..], null, null);
+            pp2_engine.prefill_observer = null;
+
+            if (pp2_engine.prefill_aborted) {
+                tiger.print_stderr(
+                    "[longctx] fill aborted at chunk={d} gpu={d} rc={d}: {d} of {d} prompt tokens reached the KV ring\n",
+                    .{
+                        pp2_engine.prefill_abort_chunk,
+                        pp2_engine.prefill_abort_device,
+                        pp2_engine.prefill_abort_rc,
+                        state.cumulative,
+                        prompt_len,
+                    },
+                );
+                return 1;
+            }
+            if (stats.prompt_exceeds_context) {
+                tiger.print_stderr(
+                    "[longctx] prompt_tokens={d} does not fit in --ctx={d}; prefill needs prompt_tokens < ctx\n",
+                    .{ prompt_len, ctx },
+                );
+                return 1;
+            }
+            if (state.chunks == 0) {
+                tiger.print_stderr("[longctx] prefill reported no chunks; nothing was measured\n", .{});
+                return 1;
+            }
+
+            const overall_tok_s: f64 = if (state.total_ms > 0.0)
+                (@as(f64, @floatFromInt(state.cumulative)) * 1000.0) / state.total_ms
+            else
+                0.0;
+            const last_first_ratio: f64 = if (state.first_tok_s > 0.0) state.last_tok_s / state.first_tok_s else 0.0;
+            const path_name = longctxPathName(state.path_mask);
+            tiger.print_stdout("=== LONGCTX PP2 SUMMARY ===\n", .{});
+            tiger.print_stdout(
+                "  layout={s} kv={s} ctx={d} prompt_tokens={d}\n",
+                .{ pp2.getLayout().name(), kv_format.name(), ctx, prompt_len },
+            );
+            tiger.print_stdout(
+                "  chunks={d} tokens_filled={d} chunk_tokens={d} (min={d} max={d}) path={s} SQUID_NO_TC_PREFILL={s}\n",
+                .{
+                    state.chunks,
+                    state.cumulative,
+                    state.chunk_tokens_max,
+                    state.chunk_tokens_min,
+                    state.chunk_tokens_max,
+                    path_name,
+                    if (tiger.getenv("SQUID_NO_TC_PREFILL") != null) "set" else "unset",
+                },
+            );
+            tiger.print_stdout(
+                "  total_ms={d:.1} overall_tok_s={d:.2}\n",
+                .{ state.total_ms, overall_tok_s },
+            );
+            tiger.print_stdout(
+                "  first_chunk_tok_s={d:.2} last_chunk_tok_s={d:.2} last/first={d:.3}\n",
+                .{ state.first_tok_s, state.last_tok_s, last_first_ratio },
+            );
+            tiger.print_stdout(
+                "  peak_vram_gpu0={d}MiB peak_vram_gpu1={d}MiB\n",
+                .{ longctxMib(state.peak_used_bytes[0]), longctxMib(state.peak_used_bytes[1]) },
+            );
+            tiger.print_stdout(
+                "  engine_prefill_ms={d:.1} (context reset + first-token copyback included)\n",
+                .{stats.prefill_ms},
+            );
+            tiger.print_stdout(
+                "{{\"longctx_summary\":{{\"layout\":\"{s}\",\"kv\":\"{s}\",\"ctx\":{d},\"prompt_tokens\":{d},\"chunks\":{d},\"path\":\"{s}\",\"chunk_tokens_min\":{d},\"chunk_tokens_max\":{d},\"total_ms\":{d:.3},\"overall_tok_s\":{d:.2},\"first_chunk_tok_s\":{d:.2},\"last_chunk_tok_s\":{d:.2},\"peak_vram_gpu0_mib\":{d},\"peak_vram_gpu1_mib\":{d}}}}}\n",
+                .{
+                    pp2.getLayout().name(),
+                    kv_format.name(),
+                    ctx,
+                    prompt_len,
+                    state.chunks,
+                    path_name,
+                    state.chunk_tokens_min,
+                    state.chunk_tokens_max,
+                    state.total_ms,
+                    overall_tok_s,
+                    state.first_tok_s,
+                    state.last_tok_s,
+                    longctxMib(state.peak_used_bytes[0]),
+                    longctxMib(state.peak_used_bytes[1]),
+                },
+            );
+            return 0;
+        }
         const test_positions = [_]u32{ 1024, 16384, 32768, 65536, 131072, 262144, 393216, 524288, 786432, 1048000 };
         const total_vram_gib: f64 = @as(f64, @floatFromInt(model_weights.arena.capacity_bytes + engine.arena.capacity_bytes)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
@@ -791,7 +1056,10 @@ fn print_usage() void {
             "      of both top-k sets and treats the rest of the vocabulary as one bin whose weight is\n" ++
             "      printed as `max mass outside both top-k sets`.\n" ++
             "      Requires at least --kld-steps+1 prompt tokens; --ctx must exceed the token count.\n" ++
-            "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++
+            "  squid5090 longctx  <model_dir> [--mode nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576] [--pp2 [--pp2-layout 12:12|reverse]] [--prompt TEXT|--tokens CSV|--tokens-file PATH]\n" ++
+            "      Without --pp2: decode-at-position scaling table (single GPU). With --pp2: prefill-only fill of\n" ++
+            "      prompt tokens (or a synthetic filler of --ctx-1 tokens), one line + one JSON object per chunk,\n" ++
+            "      then a summary with total and first/last-chunk tok/s, peak VRAM per GPU and the prefill path.\n" ++
             "  squid5090 tokenize <model_dir> --prompt TEXT [--raw]\n" ++
             "  squid5090 gpuid    <model_dir|->\n",
     );
