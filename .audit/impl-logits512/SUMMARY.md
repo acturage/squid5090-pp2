@@ -188,7 +188,11 @@ PP2 batched, passes on single-GPU at the same chunk length).
   matrix), `state_cmp.py` (per-visit state diff), `state_final.py`, `rowpat.py`.
 - Instrumented tree on iron: `/home/iron/scratch/logits512/inst` (committed
   `feat/prefill-boundary` = 7db543e + `statedump.zig`; verified diff vs 7db543e
-  is instrumentation only, no functional change).
+  is instrumentation only — the one functional-looking hunk is
+  `SQUID_TC_CHUNK_ALIGN`, env-gated and unset in every run here).
+- Evidence checked into the repo: `.audit/impl-logits512/evidence/`
+  (`dumps-and-distances.txt` = verbatim top-5/KL outputs for every run,
+  `logs/` = full run logs incl. `[state]` lines, `st_*.txt` = per-visit hashes).
 - Raw dumps/logs: `/home/iron/scratch/logits512/work/{n512_*,n520_*,s512_*,s520_*,kv512_*}.{log,rows.bin,rows.idx,bin,idx}`.
 - Upstream `origin/main` 124afb8 was built (`/home/iron/scratch/logits512-upstream`,
   `zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda`) but **cannot load on a

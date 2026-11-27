@@ -47,10 +47,20 @@ Why the threshold is 512 and not 256: `dispatch_wgemm_tm` selects the tile-M tem
 TM=32 and passes; 760 / 1016 / 2040 use TM=128 and fail. So the defect lives in the **TM=128 tile
 path** at a 248-token remainder, not in the batched chunking as such.
 
-**Separate second bug, not to be conflated:** at n=512 the *per-8* PP2 path also diverges from
-single-GPU (196997,825 vs 68014,146043), while at 768 and 1024 per-8 matches single-GPU. That is
-PP2-specific and length-specific - it is not the tile bug, and comparing batched directly to
-single-GPU mixes the two. Always compare batched against per-8; use single-GPU as a third opinion.
+**Separate second bug, not to be conflated:** at n=512 the *per-8* PP2 path was reported to
+diverge from single-GPU (196997,825 vs 68014,146043), while at 768 and 1024 per-8 matches
+single-GPU. Measured at 512 (`.audit/impl-logits512/SUMMARY.md`), that is a near-tie, not a
+second defect: the two candidate tokens are 68014 and 196997, and their logit margin is
++0.049 (single, `--kv fp8`), +0.26 (per-8, fp8), -0.018 (per-8, q4), -0.16 (per-8, bf16).
+So per-8 flips argmax with the KV format while single-GPU keeps 68014 at +0.05..+0.09.
+**Do not assert token identity at 512** - assert distribution distance at the final position
+(KL(per8||cand) < ~0.02 nats, top-20 overlap >= 19/20) or accept either of the top-2 while
+the margin is under ~0.5. Batched, by contrast, is 2.5-2.8 nats off in *every* KV format
+(KL(per8||batched) = 0.84-1.0 nats) - that is the real 512 case, and it is this bug, at a
+chunk of 504. Note it fails on PP2 batched while single-GPU, which also runs one batched
+chunk of 504 at n=512, is correct: the defect is in the PP2 cross-device batched chunk
+(`pp2_engine.zig`, `run_prefill_chunk_batched`), not in the 504 chunk shape itself.
+Comparing batched against per-8 is still right; use single-GPU as the third opinion.
 
 248 = 31 x 8, so the shape is a tail that consumes full 8-token slots and leaves the last slot of a
 32-slot group unwritten, or a mask/loop bound derived from `chunk % 256` with an off-by-one. Suspect
