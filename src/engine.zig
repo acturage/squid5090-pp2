@@ -207,6 +207,12 @@ pub const Engine = struct {
     ds_v_scale: [constants.mtp_layer_count]?*anyopaque = .{ null, null, null },
     ds_f_ring: ?[*]f32 = null,
 
+    /// Device properties queried once per device (init_owned), and the launch geometry selected
+    /// from them. Nothing below may assume a 170-SM 5090: the two block counts are the launch grid,
+    /// the stage-1 scratch stride and the stage-2 reduction bound of the LM-head and Markov heads.
+    gpu: cuda.CGpuProps = .{},
+    geom: cuda.LaunchGeometry = .{},
+
     // Activation scratch arena (sized for B = mtp_block_size_max = 8)
     split_buf: [*]f32 = undefined,
     d_pos: *i32 = undefined,
@@ -296,11 +302,30 @@ pub const Engine = struct {
     p_ctrl_f: [*]f32 = undefined,
     p_ctrl_g: [*]f32 = undefined,
 
-    /// Log the queried device properties. Every launch-geometry decision downstream must come
-    /// from these numbers; nothing in this engine may assume a 170-SM 5090.
-    pub fn logGpuProfile(device_id: u32) void {
-        var p: cuda.CGpuProps = .{};
-        tiger.assert_cuda(cuda.squid_cuda_gpu_props(@intCast(device_id), &p));
+    /// Select the per-device launch geometry from the queried properties. This is the *only* place
+    /// the persistent block counts are computed; every launch site reads `self.geom`.
+    pub fn geometryFor(p: *const cuda.CGpuProps) cuda.LaunchGeometry {
+        const sm: u32 = @intCast(p.sm_count);
+        return .{
+            .lm_head_blocks = cuda.gridBlocks(
+                sm,
+                constants.lm_head_blocks_per_sm,
+                constants.lm_head_waves,
+                constants.lm_head_blocks_min,
+                constants.lm_head_blocks_max,
+            ),
+            .markov_blocks = cuda.gridBlocks(
+                sm,
+                constants.markov_blocks_per_sm,
+                constants.markov_waves,
+                constants.markov_blocks_min,
+                constants.markov_blocks_max,
+            ),
+        };
+    }
+
+    /// Log the queried device properties and the geometry they select (one `[gpu]` line per device).
+    pub fn logGpuProfile(device_id: u32, p: *const cuda.CGpuProps, g: cuda.LaunchGeometry) void {
         const name = std.mem.sliceTo(&p.name, 0);
         const mib: f64 = 1024.0 * 1024.0;
         const gib: f64 = mib * 1024.0;
@@ -308,7 +333,7 @@ pub const Engine = struct {
         const bw_gbs = @as(f64, @floatFromInt(p.mem_clock_khz)) * 1000.0 * 2.0 *
             (@as(f64, @floatFromInt(p.mem_bus_width)) / 8.0) / 1e9;
         tiger.print_stdout(
-            "[gpu] dev={d} {s} cc={d}.{d} sms={d} l2={d:.1}MiB regs/sm={d} smem/sm={d:.0}KiB smem/block_optin={d:.0}KiB max_thr/sm={d} bus={d}bit bw={d:.0}GB/s vram={d:.1}GiB\n",
+            "[gpu] dev={d} {s} cc={d}.{d} sms={d} l2={d:.1}MiB regs/sm={d} smem/sm={d:.0}KiB smem/block_optin={d:.0}KiB max_thr/sm={d} bus={d}bit bw={d:.0}GB/s vram={d:.1}GiB lm_head_blocks={d} markov_blocks={d}\n",
             .{
                 device_id,
                 name,
@@ -323,8 +348,17 @@ pub const Engine = struct {
                 p.mem_bus_width,
                 bw_gbs,
                 @as(f64, @floatFromInt(p.total_global_mem)) / gib,
+                g.lm_head_blocks,
+                g.markov_blocks,
             },
         );
+    }
+
+    /// Query + log for one device without an engine (the `gpuid` command; no weights, no VRAM).
+    pub fn logGpuProfileFor(device_id: u32) void {
+        var p: cuda.CGpuProps = .{};
+        tiger.assert_cuda(cuda.squid_cuda_gpu_props(@intCast(device_id), &p));
+        logGpuProfile(device_id, &p, geometryFor(&p));
     }
 
     pub fn init(
@@ -358,7 +392,12 @@ pub const Engine = struct {
         self.schedule = constants.build_visit_schedule();
 
         tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device_id)));
-        logGpuProfile(device_id);
+        self.gpu = .{};
+        tiger.assert_cuda(cuda.squid_cuda_gpu_props(@intCast(device_id), &self.gpu));
+        self.geom = geometryFor(&self.gpu);
+        tiger.assert(self.geom.lm_head_blocks <= constants.lm_head_blocks_max);
+        tiger.assert(self.geom.markov_blocks <= constants.markov_blocks_max);
+        logGpuProfile(device_id, &self.gpu, self.geom);
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.aux_stream));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.fork_event, 1));
@@ -483,8 +522,8 @@ pub const Engine = struct {
         self.ds_mix = self.arena.alloc_many(f32, 3 * b_max * constants.hidden_dim);
         self.ds_kv = self.arena.alloc_many(f32, b_max * 2 * constants.kv_dim);
         self.ds_ws = self.arena.alloc_many(f32, constants.dspark_workspace_floats);
-        self.lm_blk_val = self.arena.alloc_many(f32, b_max * 1024);
-        self.lm_blk_idx = self.arena.alloc_many(i32, b_max * 1024);
+        self.lm_blk_val = self.arena.alloc_many(f32, b_max * constants.lm_head_blocks_max);
+        self.lm_blk_idx = self.arena.alloc_many(i32, b_max * constants.lm_head_blocks_max);
         self.lm_logits = self.arena.alloc_many(f32, b_max * constants.vocab_unpadded_count);
         self.d_sample_cfg = self.arena.alloc_one(cuda.CSampleConfig);
         const zero_cfg: cuda.CSampleConfig = .{};
@@ -1217,6 +1256,8 @@ pub const Engine = struct {
                         self.split_buf,
                         self.ds_f_ring.?,
                         self.ds_ws,
+                        @intCast(constants.dspark_workspace_floats),
+                        @intCast(self.geom.markov_blocks),
                         self.d_drafts,
                         null,
                         self.stream,
@@ -2706,6 +2747,7 @@ pub const Engine = struct {
                 self.d_sample_cfg,
                 self.d_pos,
                 batch_size,
+                @intCast(self.geom.lm_head_blocks),
                 self.stream,
             );
             if (commit_dspark) {
@@ -2807,6 +2849,8 @@ pub const Engine = struct {
             self.split_buf,
             self.ds_f_ring.?,
             self.ds_ws,
+            @intCast(constants.dspark_workspace_floats),
+            @intCast(self.geom.markov_blocks),
             self.d_drafts,
             null,
             self.stream,
@@ -2842,6 +2886,8 @@ pub const Engine = struct {
                 self.split_buf,
                 self.ds_f_ring.?,
                 self.ds_ws,
+                @intCast(constants.dspark_workspace_floats),
+                @intCast(self.geom.markov_blocks),
                 self.d_drafts,
                 self.d_draft_conf,
                 self.stream,
@@ -2975,7 +3021,7 @@ fn compute_runtime_vram_bytes(
     total += tiger.align_up_u64(3 * b * constants.hidden_dim * 4, a); // ds_mix
     total += tiger.align_up_u64(b * 2 * constants.kv_dim * 4, a); // ds_kv
     total += tiger.align_up_u64(constants.dspark_workspace_floats * 4, a); // ds_ws
-    total += 2 * tiger.align_up_u64(b * 1024 * 4, a); // lm_blk_val, lm_blk_idx
+    total += 2 * tiger.align_up_u64(b * constants.lm_head_blocks_max * 4, a); // lm_blk_val, lm_blk_idx
     total += tiger.align_up_u64(b * constants.vocab_unpadded_count * 4, a); // lm_logits
     total += tiger.align_up_u64(@sizeOf(cuda.CSampleConfig), a); // d_sample_cfg
 

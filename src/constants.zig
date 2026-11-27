@@ -50,6 +50,38 @@ pub const kv_q4_scales_per_token: u32 = kv_head_count * kv_q4_groups_per_head; /
 pub const split_buffer_floats: u64 = 2_050_000;
 pub const dspark_workspace_floats: u64 = 2_000_000;
 
+// --- Launch geometry: selected per device from the queried CGpuProps, never from an SM count ---
+//
+// The two persistent reductions below have a block count that is simultaneously the launch grid,
+// the stride of the per-block argmax write and the bound of the stage-2 read, so the *same* value
+// must reach every role. It is computed once at engine init by cuda.gridBlocks() and passed down
+// as an explicit kernel argument.
+//
+// lm_head_blocks_max: the stage-1 scratch planes are allocated as mtp_block_size_max *
+// lm_head_blocks_max floats (engine alloc + planner), so this is the hard ceiling.
+pub const lm_head_blocks_max: u32 = 1024;
+// Resident CTAs/SM measured with cuobjdump -res-usage on sm_120a (102,400 B smem, 65,536 regs,
+// 1,536 threads per SM): lm_head_stage1_kernel<1,2> REG 96 SHARED 5,760 @256 thr -> 65,536/(256*96)
+// = 2.6 CTAs, smem 17 CTAs, threads 6 -> registers bind at 2. This is the minimum over the whole
+// stage-1 family (B=1..8, NVFP4/FP8/BF16), so 2 is safe for every instantiation the dispatcher
+// can pick.
+pub const lm_head_blocks_per_sm: u32 = 2;
+// The author's 680 = 4 waves x 170 SMs; 4 waves of a fully resident 36-SM part is 4*36*2 = 288.
+pub const lm_head_waves: u32 = 4;
+pub const lm_head_blocks_min: u32 = 32;
+
+// markov_blocks_max: markov_fold_argmax_stage1 writes 4 block-indexed planes inside
+// dspark_workspace_floats, i.e. 4 floats per block. At the shipped V_draft=200,058 / 8 drafts the
+// carve ends 277,856 floats short of the 2,000,000-float workspace, so 2,048 blocks (+8,192 floats)
+// still fits; the launcher additionally refuses to run if the carve would overrun.
+pub const markov_blocks_max: u32 = 2048;
+// markov_fold_argmax_stage1_kernel<2> REG 35 SHARED 1,792 @256 thr -> registers allow 7, smem 57,
+// threads 1,536/256 bind at 6.
+pub const markov_blocks_per_sm: u32 = 6;
+// The author's 340 = 2 blocks/SM x 170 SMs = one full residency of a persistent grid.
+pub const markov_waves: u32 = 1;
+pub const markov_blocks_min: u32 = 16;
+
 pub const vram_alignment_bytes: u64 = 256;
 pub const qrgs_out_dim: u32 = query_dim + r_dim + query_dim + head_count; // 6552
 pub const dspark_qkv_out_dim: u32 = query_dim + 2 * kv_dim; // 5120

@@ -2,6 +2,7 @@
 #include "kernels_common.cuh"
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace squid {
 
@@ -852,7 +853,13 @@ static void dispatch_linear_h_b(
 // Fused LM Head + Softcap(30) + GPU Argmax (HALF-WARP NVFP4 -> 0% tail waste!)
 // ============================================================================
 
-constexpr int LM_HEAD_BLOCKS = 680;
+// LM-head stage-1 blocks are a *runtime* launch parameter (`blocks`, selected per device from the
+// queried SM count — see src/cuda.zig gridBlocks()), not a compile-time constant: the same value is
+// the launch grid, the stride of blk_max_* below and the bound of the stage-2 reduction. The
+// scratch planes hold mtp_block_size_max * 1024 entries, so 1024 is the hard ceiling (enforced by
+// the engine alloc and re-checked in launch_lm_head_argmax).
+constexpr int LM_HEAD_SCRATCH_ROWS = 1024;
+
 
 __device__ __forceinline__ float hash_gumbel(uint64_t seed, int32_t pos, int32_t tok) {
     uint64_t h = seed ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ULL)
@@ -879,7 +886,7 @@ lm_head_stage1_kernel(
     float* __restrict__ blk_max_val,
     int32_t* __restrict__ blk_max_idx,
     const SampleConfig* __restrict__ sample_cfg,
-    int V) {
+    int V, int blocks) {
     const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp > 0.0f);
     __shared__ uint16_t s_x16[B_CONST * HIDDEN];
     int tid = threadIdx.x;
@@ -1023,12 +1030,12 @@ lm_head_stage1_kernel(
         for (int w = 1; w < RPB; ++w) {
             if (sm_val[b][w] > bv || (sm_val[b][w] == bv && sm_idx[b][w] < bi)) { bv = sm_val[b][w]; bi = sm_idx[b][w]; }
         }
-        blk_max_val[b * LM_HEAD_BLOCKS + blockIdx.x] = bv;
-        blk_max_idx[b * LM_HEAD_BLOCKS + blockIdx.x] = bi;
+        blk_max_val[b * blocks + blockIdx.x] = bv;
+        blk_max_idx[b * blocks + blockIdx.x] = bi;
     }
 }
 
-// B=2..8 Tensor Core NVFP4 LM Head Stage 1 (680 persistent CTAs, 6 warps = 192 threads, mma.m16n8k16)!
+// B=2..8 Tensor Core NVFP4 LM Head Stage 1 (persistent CTAs = `blocks`, 6 warps = 192 threads, mma.m16n8k16)!
 template <int B_CONST>
 __global__ void __launch_bounds__(192)
 lm_head_nvfp4_mma_stage1_kernel(
@@ -1040,7 +1047,7 @@ lm_head_nvfp4_mma_stage1_kernel(
     float* __restrict__ blk_max_val,
     int32_t* __restrict__ blk_max_idx,
     const SampleConfig* __restrict__ sample_cfg,
-    int V, uint32_t zero) {
+    int V, int blocks, uint32_t zero) {
     const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp > 0.0f);
     constexpr int SPLITK = 6;
     constexpr int U = 3; // 6 * 3 * 128 = 2304
@@ -1166,8 +1173,8 @@ lm_head_nvfp4_mma_stage1_kernel(
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             if (tid == 0) {
-                blk_max_val[b * LM_HEAD_BLOCKS + blockIdx.x] = bv;
-                blk_max_idx[b * LM_HEAD_BLOCKS + blockIdx.x] = bi;
+                blk_max_val[b * blocks + blockIdx.x] = bv;
+                blk_max_idx[b * blocks + blockIdx.x] = bi;
             }
         }
     }
@@ -1181,7 +1188,8 @@ __global__ void lm_head_stage2_argmax_kernel(
     const SampleConfig* __restrict__ sample_cfg,
     const int32_t* __restrict__ d_pos,
     int V,
-    int B) {
+    int B,
+    int blocks) {
     pdl_wait();
     pdl_trigger();
     int b = blockIdx.x;
@@ -1189,9 +1197,11 @@ __global__ void lm_head_stage2_argmax_kernel(
     int tid = threadIdx.x;
     float bv = -1e30f;
     int32_t bi = 0;
-    for (int i = tid; i < LM_HEAD_BLOCKS; i += 256) {
-        float v = blk_max_val[b * LM_HEAD_BLOCKS + i];
-        int32_t idx = blk_max_idx[b * LM_HEAD_BLOCKS + i];
+    // Must read exactly the slots stage 1 wrote: `blocks` == its launch grid. Ties keep the
+    // lowest global vocab index (`idx < bi`), so the result is independent of block order.
+    for (int i = tid; i < blocks; i += 256) {
+        float v = blk_max_val[b * blocks + i];
+        int32_t idx = blk_max_idx[b * blocks + i];
         if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
     }
     #pragma unroll
@@ -1722,46 +1732,53 @@ template <int B_CONST>
 static void dispatch_lm_head(
     const LinearWeight& u, const float* x, int32_t* out_toks, float* out_logits,
     float* s_val, int32_t* s_idx, const SampleConfig* sample_cfg, const int32_t* d_pos,
-    cudaStream_t stream) {
+    int blocks, cudaStream_t stream) {
     if (u.kind == WeightKind::NVFP4) {
         if constexpr (B_CONST >= 2) {
-            launch_pdl(lm_head_nvfp4_mma_stage1_kernel<B_CONST>, dim3(LM_HEAD_BLOCKS), 192, stream,
+            launch_pdl(lm_head_nvfp4_mma_stage1_kernel<B_CONST>, dim3(blocks), 192, stream,
                 static_cast<const uint8_t*>(u.data), u.scales, u.global_scale,
-                x, out_logits, s_val, s_idx, sample_cfg, u.rows, 0u);
+                x, out_logits, s_val, s_idx, sample_cfg, u.rows, blocks, 0u);
         } else {
-            launch_pdl(lm_head_stage1_kernel<B_CONST, 2>, dim3(LM_HEAD_BLOCKS), 256, stream,
+            launch_pdl(lm_head_stage1_kernel<B_CONST, 2>, dim3(blocks), 256, stream,
                 u.data, u.scales, static_cast<const float*>(nullptr), u.global_scale,
-                x, out_logits, s_val, s_idx, sample_cfg, u.rows);
+                x, out_logits, s_val, s_idx, sample_cfg, u.rows, blocks);
         }
     } else if (u.kind == WeightKind::FP8) {
-        lm_head_stage1_kernel<B_CONST, 1><<<LM_HEAD_BLOCKS, 256, 0, stream>>>(
-            u.data, nullptr, u.row_scales, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows);
+        lm_head_stage1_kernel<B_CONST, 1><<<blocks, 256, 0, stream>>>(
+            u.data, nullptr, u.row_scales, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows, blocks);
     } else {
-        lm_head_stage1_kernel<B_CONST, 0><<<LM_HEAD_BLOCKS, 256, 0, stream>>>(
-            u.data, nullptr, nullptr, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows);
+        lm_head_stage1_kernel<B_CONST, 0><<<blocks, 256, 0, stream>>>(
+            u.data, nullptr, nullptr, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows, blocks);
     }
     launch_pdl(lm_head_stage2_argmax_kernel, dim3(B_CONST), 256, stream,
-        s_val, s_idx, out_logits, out_toks, sample_cfg, d_pos, u.rows, B_CONST);
+        s_val, s_idx, out_logits, out_toks, sample_cfg, d_pos, u.rows, B_CONST, blocks);
 }
 
 void launch_lm_head_argmax(
     const LinearWeight& unembed, const float* x, int32_t* out_tokens, float* out_logits,
     float* scratch_vals, int32_t* scratch_idxs, const SampleConfig* sample_cfg,
-    const int32_t* d_pos, int B, cudaStream_t stream) {
+    const int32_t* d_pos, int B, int blocks, cudaStream_t stream) {
+    // One value, three roles (grid, stage-1 write stride, stage-2 read bound): reject anything the
+    // scratch planes cannot hold instead of silently corrupting the row that follows.
+    if (blocks < 1 || blocks > LM_HEAD_SCRATCH_ROWS) {
+        fprintf(stderr, "launch_lm_head_argmax: blocks=%d outside [1, %d] (scratch stride)\n",
+                blocks, LM_HEAD_SCRATCH_ROWS);
+        std::exit(1);
+    }
     switch (B) {
-        case 1: dispatch_lm_head<1>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 2: dispatch_lm_head<2>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 3: dispatch_lm_head<3>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 4: dispatch_lm_head<4>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 5: dispatch_lm_head<5>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 6: dispatch_lm_head<6>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 7: dispatch_lm_head<7>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
-        case 8: dispatch_lm_head<8>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, stream); break;
+        case 1: dispatch_lm_head<1>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 2: dispatch_lm_head<2>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 3: dispatch_lm_head<3>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 4: dispatch_lm_head<4>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 5: dispatch_lm_head<5>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 6: dispatch_lm_head<6>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 7: dispatch_lm_head<7>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
+        case 8: dispatch_lm_head<8>(unembed, x, out_tokens, out_logits, scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream); break;
         default:
             for (int i = 0; i < B; ++i) {
                 dispatch_lm_head<1>(unembed, x + (size_t)i * HIDDEN, out_tokens + i,
                     out_logits ? out_logits + (size_t)i * unembed.rows : nullptr,
-                    scratch_vals, scratch_idxs, sample_cfg, d_pos, stream);
+                    scratch_vals, scratch_idxs, sample_cfg, d_pos, blocks, stream);
             }
             break;
     }

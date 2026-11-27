@@ -800,9 +800,9 @@ void squid_launch_mega_mlp_post_next_depth_norm(
 void squid_launch_lm_head_argmax(
     const CLinearWeight* unembed, const float* x, int32_t* out_tokens, float* out_logits,
     float* scratch_vals, int32_t* scratch_idxs, const SampleConfig* sample_cfg, const int32_t* d_pos,
-    int32_t B, void* stream) {
+    int32_t B, int32_t blocks, void* stream) {
     launch_lm_head_argmax(to_lw(*unembed), x, out_tokens, out_logits, scratch_vals, scratch_idxs,
-                          sample_cfg, d_pos, B, static_cast<cudaStream_t>(stream));
+                          sample_cfg, d_pos, B, blocks, static_cast<cudaStream_t>(stream));
 }
 
 void squid_launch_dspark_commit(
@@ -825,7 +825,8 @@ void squid_launch_dspark_draft(
     const int32_t* d_anchor_token, const int32_t* d_pos, int32_t num_drafts,
     void* const* ctx_k, void* const* ctx_v, const void* const* ctx_ks, const void* const* ctx_vs,
     const int32_t* ctx_cap, uint8_t global_kv_fmt, float* split_buf,
-    const float* f_ring, float* workspace, int32_t* out_draft_tokens, float* out_draft_conf, void* stream) {
+    const float* f_ring, float* workspace, int64_t workspace_floats, int32_t markov_blocks,
+    int32_t* out_draft_tokens, float* out_draft_conf, void* stream) {
     ModelWeights mw;
     mw.embed = const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(embed));
     mw.embed_norm = const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(embed_norm));
@@ -837,6 +838,7 @@ void squid_launch_dspark_draft(
     int cap[MTP_LAYERS] = {ctx_cap[0], ctx_cap[1], ctx_cap[2]};
     launch_dspark_draft(mw, d_anchor_token, d_pos, num_drafts, ck, cv, cks, cvs, cap,
                         static_cast<KVFormat>(global_kv_fmt), split_buf, f_ring, workspace,
+                        markov_blocks, (long long)workspace_floats,
                         out_draft_tokens, out_draft_conf, static_cast<cudaStream_t>(stream));
 }
 

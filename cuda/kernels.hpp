@@ -46,11 +46,12 @@ void launch_lm_head_argmax(
     const float* x,                  // [B, HIDDEN]
     int32_t* out_tokens,             // [B]
     float* out_logits,               // optional [B, VOCAB_UNPADDED]
-    float* scratch_vals,             // [B, 1024]
-    int32_t* scratch_idxs,           // [B, 1024]
+    float* scratch_vals,             // [B, blocks] (allocated [B, 1024])
+    int32_t* scratch_idxs,           // [B, blocks] (allocated [B, 1024])
     const SampleConfig* sample_cfg,  // optional device pointer
     const int32_t* d_pos,            // optional device pointer (batch start pos)
     int B,
+    int blocks,                      // stage-1/2 persistent CTAs: grid == scratch stride == stage-2 bound
     cudaStream_t stream);
 
 // Build deduplicated expert groups for B tokens (B = 2..8)
@@ -442,6 +443,8 @@ void launch_dspark_draft(
     float* split_buf,              // [600000] floats scratch for global Split-K
     const float* f_ring,           // [16, HIDDEN], reads (pos - 1) & 15
     float* workspace,              // preallocated workspace for DSpark block & Markov head
+    int markov_blocks,             // markov stage-1/2 CTAs: grid == blk_* plane stride == stage-2 bound
+    long long workspace_floats,    // capacity of `workspace`, in floats (checked before carving)
     int32_t* out_draft_tokens,     // [num_drafts]
     float* out_draft_conf,         // optional [num_drafts] max softmax probability
     cudaStream_t stream);

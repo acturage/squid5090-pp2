@@ -1,6 +1,8 @@
 #include "kernels.hpp"
 #include "kernels_common.cuh"
 
+#include <cstdlib>
+
 namespace squid {
 
 namespace {
@@ -635,7 +637,10 @@ dspark_base_logits_nvfp4_mma_kernel(
     }
 }
 
-constexpr int MARKOV_BLOCKS = 340; // 2 blocks/SM (16 rows/block = 5440 concurrent rows -> 0% tail!)
+// Markov fold+argmax blocks are a *runtime* launch parameter (`blocks`, selected per device from
+// the queried SM count — see src/cuda.zig gridBlocks()). The same value is the launch grid, the
+// stride of the four blk_* scratch planes carved below and the bound of the stage-2 reduction; the
+// author's 340 was 2 blocks/SM x 170 SMs, i.e. one full residency of a persistent grid.
 
 template <int KIND> // 0=BF16, 2=NVFP4
 __global__ void __launch_bounds__(256)
@@ -651,7 +656,7 @@ markov_fold_argmax_stage1_kernel(
     int32_t* __restrict__ blk_idx,
     float* __restrict__ blk_cm,
     float* __restrict__ blk_csum,
-    int V) {
+    int V, int blocks) {
     __shared__ __half s_lh[256];
     __shared__ float s_lf[256];
     int tid = threadIdx.x;
@@ -747,13 +752,16 @@ __global__ void markov_fold_argmax_stage2_kernel(
     const float* __restrict__ blk_csum,
     const int32_t* __restrict__ draft_vocab_ids, // optional remap to real vocab ID
     int32_t* __restrict__ out_tok,
-    float* __restrict__ out_conf) {
+    float* __restrict__ out_conf,
+    int blocks) {
     int tid = threadIdx.x;
     float bv = -1e30f;
     int32_t bi = 0;
     float cm = -1e30f;
     float csum = 0.0f;
-    for (int i = tid; i < MARKOV_BLOCKS; i += 256) {
+    // `blocks` is exactly the stage-1 grid, i.e. the number of slots written. Ties keep the lowest
+    // global vocab index so the winner does not depend on which block happened to report it.
+    for (int i = tid; i < blocks; i += 256) {
         float v = blk_val[i];
         int32_t idx = blk_idx[i];
         if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
@@ -870,7 +878,8 @@ void launch_dspark_draft(
     void* ctx_k[MTP_LAYERS], void* ctx_v[MTP_LAYERS],
     const __half* ctx_ks[MTP_LAYERS], const __half* ctx_vs[MTP_LAYERS],
     int ctx_cap[MTP_LAYERS], KVFormat global_kv_fmt, float* split_buf,
-    const float* f_ring, float* ws, int32_t* out_draft_tokens, float* out_draft_conf, cudaStream_t stream) {
+    const float* f_ring, float* ws, int markov_blocks, long long ws_floats,
+    int32_t* out_draft_tokens, float* out_draft_conf, cudaStream_t stream) {
     const DsparkWeights& dw = mw.dspark;
 
     // Partition preallocated DSpark workspace (in floats):
@@ -889,10 +898,21 @@ void launch_dspark_draft(
     float* state       = c_h + MTP_MAX_DRAFTS * (3 * MTP_MARKOV_RANK);
     float* raw_rnn     = state + MTP_MARKOV_RANK;
     float* blk_val     = raw_rnn + 3 * MTP_MARKOV_RANK;
-    int32_t* blk_idx   = reinterpret_cast<int32_t*>(blk_val + MARKOV_BLOCKS);
-    float* blk_cm      = reinterpret_cast<float*>(blk_idx + MARKOV_BLOCKS);
-    float* blk_csum    = blk_cm + MARKOV_BLOCKS;
-    float* base_logits = blk_csum + MARKOV_BLOCKS;
+    int32_t* blk_idx   = reinterpret_cast<int32_t*>(blk_val + markov_blocks);
+    float* blk_cm      = reinterpret_cast<float*>(blk_idx + markov_blocks);
+    float* blk_csum    = blk_cm + markov_blocks;
+    float* base_logits = blk_csum + markov_blocks;
+
+    // The four blk_* planes are `markov_blocks` wide and base_logits follows them, so the workspace
+    // the engine handed us must reach base_logits + num_drafts*Vd. Refuse rather than overrun it.
+    const long long ws_need = (long long)(base_logits - ws) +
+                              (long long)num_drafts * (long long)dw.draft_vocab_size;
+    if (markov_blocks < 1 || num_drafts < 1 || ws_need > ws_floats) {
+        fprintf(stderr,
+                "launch_dspark_draft: workspace overrun: blocks=%d need=%lld have=%lld floats\n",
+                markov_blocks, ws_need, ws_floats);
+        std::exit(1);
+    }
 
     bool use_half = (dw.layers[0].w_qkv.kind != WeightKind::BF16);
 
@@ -988,17 +1008,17 @@ void launch_dspark_draft(
 
         const float* bl_i = base_logits + (size_t)i * Vd;
         if (dw.fold_w.kind == WeightKind::NVFP4) {
-            markov_fold_argmax_stage1_kernel<2><<<MARKOV_BLOCKS, 256, 0, stream>>>(
+            markov_fold_argmax_stage1_kernel<2><<<markov_blocks, 256, 0, stream>>>(
                 dw.fold_w.data, dw.fold_w.scales, dw.fold_w.global_scale,
-                bl_i, fb_arg, raw_rnn, state, blk_val, blk_idx, blk_cm, blk_csum, Vd);
+                bl_i, fb_arg, raw_rnn, state, blk_val, blk_idx, blk_cm, blk_csum, Vd, markov_blocks);
         } else {
-            markov_fold_argmax_stage1_kernel<0><<<MARKOV_BLOCKS, 256, 0, stream>>>(
+            markov_fold_argmax_stage1_kernel<0><<<markov_blocks, 256, 0, stream>>>(
                 dw.fold_w.data, nullptr, 1.0f,
-                bl_i, fb_arg, raw_rnn, state, blk_val, blk_idx, blk_cm, blk_csum, Vd);
+                bl_i, fb_arg, raw_rnn, state, blk_val, blk_idx, blk_cm, blk_csum, Vd, markov_blocks);
         }
         markov_fold_argmax_stage2_kernel<<<1, 256, 0, stream>>>(
             blk_val, blk_idx, blk_cm, blk_csum, dw.draft_vocab_ids,
-            out_draft_tokens + i, out_draft_conf ? (out_draft_conf + i) : nullptr);
+            out_draft_tokens + i, out_draft_conf ? (out_draft_conf + i) : nullptr, markov_blocks);
     }
 }
 

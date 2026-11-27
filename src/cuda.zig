@@ -2,6 +2,33 @@
 // Zero @cImport dependency — fully compatible with Zig 0.17.1 and TigerStyle fixed-width types.
 
 const constants = @import("constants.zig");
+const std = @import("std");
+
+/// Launch geometry of a persistent reduction, selected once per device from the queried
+/// `CGpuProps` (src/engine.zig `geometryFor`) and then passed to the kernels as a plain int.
+pub const LaunchGeometry = struct {
+    lm_head_blocks: u32 = 0,
+    markov_blocks: u32 = 0,
+};
+
+/// Choose a persistent grid from the *queried* device, never from a hardcoded SM count.
+///
+/// `waves * sm_count * blocks_per_sm` — the author's 680 was exactly `4 waves x 170 SMs` — floored
+/// at `min_blocks` (so a tiny part still fills its stage-2 reduction) and clamped to `ceiling`, the
+/// per-block scratch the engine actually allocated. Every caller must pass the value it returns to
+/// the launch grid *and* to the stage-1 write stride *and* to the stage-2 read bound; they are one
+/// number by construction.
+pub fn gridBlocks(sm_count: u32, blocks_per_sm: u32, waves: u32, min_blocks: u32, ceiling: u32) u32 {
+    std.debug.assert(sm_count > 0);
+    std.debug.assert(blocks_per_sm > 0);
+    std.debug.assert(waves > 0);
+    std.debug.assert(min_blocks > 0);
+    std.debug.assert(ceiling >= min_blocks);
+    const target: u64 = @as(u64, sm_count) * @as(u64, blocks_per_sm) * @as(u64, waves);
+    const clamped: u32 = if (target > ceiling) ceiling else @intCast(target);
+    return @max(clamped, min_blocks);
+}
+
 
 /// Device properties from cudaGetDeviceProperties. Every launch geometry must be selected
 /// from these numbers, never from a hardcoded SM count (RTX 5090 = 170 SMs, RTX 5060 Ti = 36).
@@ -485,6 +512,7 @@ pub extern "c" fn squid_launch_lm_head_argmax(
     sample_cfg: ?*const CSampleConfig,
     d_pos: ?*const i32,
     batch_size: i32,
+    blocks: i32,
     stream: ?*anyopaque,
 ) void;
 
@@ -521,6 +549,8 @@ pub extern "c" fn squid_launch_dspark_draft(
     split_buf: [*]f32,
     f_ring: [*]const f32,
     workspace: [*]f32,
+    workspace_floats: i64,
+    markov_blocks: i32,
     out_draft_tokens: [*]i32,
     out_draft_conf: ?[*]f32,
     stream: ?*anyopaque,
