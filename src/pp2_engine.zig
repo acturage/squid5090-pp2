@@ -1,24 +1,39 @@
-// Two-device pipeline-parallel Inkling-2-Mini engine (PP2 correctness prototype).
+// Two-device pipeline-parallel Inkling-2-Mini engine.
 //
-// GPU0 owns physical layers 0..11 and GPU1 owns physical layers 12..23. Every
-// visit's KV cache and short-convolution rings stay on the device that executes
-// that visit. Only small recurrent activation state crosses PCIe at the five
-// ownership transitions. MTP is intentionally disabled in this first prototype.
+// Two ownership layouts are supported (see pp2.zig):
+//   split_12_12:      GPU0 layers 0..11, GPU1 12..23 (six segments)
+//   middle12_reverse: GPU0 6..17, GPU1 0..5 and 18..23 (three segments)
+//
+// Every visit's KV cache and short-convolution rings stay on the device that
+// executes that visit. Only small recurrent activation state crosses PCIe at
+// the ownership transitions. In the reverse layout the whole 36-visit repeated
+// block is GPU0-local and can be replayed as one CUDA graph. MTP is
+// intentionally disabled in this prototype.
 
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
 const pp2 = @import("pp2.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const std = @import("std");
 const tiger = @import("tiger.zig");
 const weights_mod = @import("weights.zig");
 
 const transition_event_count: usize = 5;
+const prefix_checkpoint_count: usize = prefix_policy.checkpoint_slots;
+const prefix_idle_ns: u64 = prefix_policy.cache_idle_ns;
+
+const PP2PrefixCheckpoint = struct {
+    pos: u32 = 0,
+    valid: bool = false,
+    data: [2][]u8 = .{ &.{}, &.{} },
+};
 
 pub const PP2Engine = struct {
     weights: [2]weights_mod.ModelWeights = .{ .{}, .{} },
     engines: [2]engine_mod.Engine = .{ .{}, .{} },
     transition_events: [5]?*anyopaque = @splat(null),
+    transition_count: usize = 0,
     // Recorded on GPU1 after its final segment of each forward; both streams
     // wait on it before the next forward's work. Without this back-pressure,
     // GPU0's next-forward segment-0 kernels and transition-0 peer copies
@@ -27,10 +42,17 @@ pub const PP2Engine = struct {
     release_event: ?*anyopaque = null,
     context_tokens_max: u32 = 0,
     kv_format: constants.KVFormat = .q4,
+    use_graphs: bool = false,
     sample_params: engine_mod.SampleParams = .{},
     initialized: bool = false,
     h_pos: i32 = 0,
     h_token: i32 = 0,
+
+    prefix_cache_enabled: bool = false,
+    prefix_session_tokens: []i32 = &.{},
+    prefix_session_len: u32 = 0,
+    prefix_last_used_ns: u64 = 0,
+    prefix_checkpoints: [prefix_checkpoint_count]PP2PrefixCheckpoint = @splat(.{}),
 
     pub fn init(
         self: *PP2Engine,
@@ -39,11 +61,13 @@ pub const PP2Engine = struct {
         context_tokens_max: u32,
         kv_format: constants.KVFormat,
         embed_on_host: bool,
+        use_graphs: bool,
     ) bool {
         tiger.assert(context_tokens_max >= 64);
         tiger.assert(quant_mode == .nvfp4);
         self.context_tokens_max = context_tokens_max;
         self.kv_format = kv_format;
+        self.use_graphs = use_graphs;
 
         var device: u32 = 0;
         while (device < pp2.device_count) : (device += 1) {
@@ -55,7 +79,7 @@ pub const PP2Engine = struct {
             self.engines[device].init_owned(
                 &self.weights[device],
                 context_tokens_max,
-                false,
+                use_graphs,
                 kv_format,
                 device,
                 device,
@@ -78,8 +102,11 @@ pub const PP2Engine = struct {
         _ = cuda.squid_cuda_device_enable_peer_access(1, 0);
 
         var transition_idx: usize = 0;
-        while (transition_idx < transition_event_count) : (transition_idx += 1) {
-            const source_device: u32 = if (transition_idx == 1 or transition_idx == 3) 1 else 0;
+        const schedule = constants.build_visit_schedule();
+        const ranges = pp2.segment_ranges(&schedule);
+        self.transition_count = ranges.len - 1;
+        while (transition_idx < self.transition_count) : (transition_idx += 1) {
+            const source_device: u32 = ranges.items[transition_idx].device;
             tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(source_device)));
             tiger.assert_cuda(cuda.squid_cuda_event_create(&self.transition_events[transition_idx], 1));
         }
@@ -93,8 +120,8 @@ pub const PP2Engine = struct {
 
         self.initialized = true;
         tiger.print_stdout(
-            "[pp2] devices=0,1 split=12:12 ctx={d} kv={s} mtp=off graphs=off\n",
-            .{ context_tokens_max, kv_format.name() },
+            "[pp2] devices=0,1 layout={s} ctx={d} kv={s} mtp=off graphs={s}\n",
+            .{ pp2.getLayout().name(), context_tokens_max, kv_format.name(), if (use_graphs) "on" else "off" },
         );
         return true;
     }
@@ -275,10 +302,13 @@ pub const PP2Engine = struct {
 
     pub fn deinit(self: *PP2Engine) void {
         if (!self.initialized) return;
+        self.deinit_prefix_cache();
 
         var transition_idx: usize = 0;
-        while (transition_idx < transition_event_count) : (transition_idx += 1) {
-            const source_device: u32 = if (transition_idx == 1 or transition_idx == 3) 1 else 0;
+        const schedule = constants.build_visit_schedule();
+        const ranges = pp2.segment_ranges(&schedule);
+        while (transition_idx < self.transition_count) : (transition_idx += 1) {
+            const source_device: u32 = ranges.items[transition_idx].device;
             tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(source_device)));
             if (self.transition_events[transition_idx]) |ev| {
                 tiger.assert_cuda(cuda.squid_cuda_event_destroy(ev));
@@ -301,10 +331,74 @@ pub const PP2Engine = struct {
         self.initialized = false;
     }
 
-    /// PP2 has no prefix-cache implementation; the OpenAI server calls this at
-    /// startup for every backend.
+    /// Enable host-RAM prefix checkpoints for both pipeline devices.
     pub fn enable_prefix_cache(self: *PP2Engine) void {
-        _ = self;
+        if (self.prefix_cache_enabled) return;
+        if (tiger.getenv("SQUID_PP2_PREFIX_CACHE")) |value| {
+            if (std.mem.eql(u8, std.mem.span(value), "0")) return;
+        }
+        tiger.assert(self.initialized);
+        self.prefix_session_tokens = tiger.alloc_host_zeroed(i32, self.context_tokens_max);
+        var bytes: usize = self.context_tokens_max * @sizeOf(i32);
+        for (&self.prefix_checkpoints) |*ckpt| {
+            for (0..2) |device| {
+                const n = self.engines[device].prefix_checkpoint_bytes(self.context_tokens_max);
+                ckpt.data[device] = tiger.alloc_host_zeroed(u8, n);
+                bytes += n;
+            }
+        }
+        self.prefix_cache_enabled = true;
+        tiger.print_stdout(
+            "[pp2-cache] cross-GPU prefix cache enabled ({d} checkpoints, idle lease={d}s, host RAM={d:.1} GiB, extra VRAM=0 MiB)\n",
+            .{ prefix_checkpoint_count, prefix_idle_ns / std.time.ns_per_s, @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0) },
+        );
+    }
+
+    fn deinit_prefix_cache(self: *PP2Engine) void {
+        if (self.prefix_session_tokens.len > 0) tiger.free_host_slice(i32, self.prefix_session_tokens);
+        for (&self.prefix_checkpoints) |*ckpt| {
+            for (ckpt.data) |buf| {
+                if (buf.len > 0) tiger.free_host_slice(u8, buf);
+            }
+        }
+        self.prefix_session_tokens = &.{};
+        self.prefix_session_len = 0;
+        self.prefix_last_used_ns = 0;
+        self.prefix_checkpoints = @splat(.{});
+        self.prefix_cache_enabled = false;
+    }
+
+    fn invalidate_prefix_cache(self: *PP2Engine) void {
+        self.prefix_session_len = 0;
+        for (&self.prefix_checkpoints) |*ckpt| ckpt.valid = false;
+    }
+
+    fn save_prefix_checkpoint(self: *PP2Engine, slot: usize, pos: u32) void {
+        tiger.assert(self.prefix_cache_enabled and slot < prefix_checkpoint_count and pos > 0);
+        const ckpt = &self.prefix_checkpoints[slot];
+        for (0..2) |device| self.engines[device].save_prefix_checkpoint(ckpt.data[device], pos);
+        ckpt.pos = pos;
+        ckpt.valid = true;
+    }
+
+    fn restore_prefix_checkpoint(self: *PP2Engine, slot: usize) u32 {
+        tiger.assert(self.prefix_cache_enabled and slot < prefix_checkpoint_count);
+        const ckpt = &self.prefix_checkpoints[slot];
+        tiger.assert(ckpt.valid);
+        for (0..2) |device| {
+            const eng = &self.engines[device];
+            eng.restore_prefix_checkpoint(ckpt.data[device], ckpt.pos);
+            eng.current_position = @intCast(ckpt.pos);
+            tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(eng.device_id)));
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(eng.d_pos), @ptrCast(&eng.current_position), @sizeOf(i32), eng.stream));
+        }
+        return ckpt.pos;
+    }
+
+    fn append_prefix_token(self: *PP2Engine, token: i32) void {
+        if (!self.prefix_cache_enabled or self.prefix_session_len >= self.context_tokens_max) return;
+        self.prefix_session_tokens[self.prefix_session_len] = token;
+        self.prefix_session_len += 1;
     }
 
     /// Uniform Engine-facing wrapper used by the OpenAI server. PP2 does not
@@ -319,25 +413,7 @@ pub const PP2Engine = struct {
         on_token: ?engine_mod.TokenCallbackFn,
         callback_context: ?*anyopaque,
     ) engine_mod.GenerateStats {
-        _ = num_drafts_in;
-        return self.generate_pp2(prompt, max_new_tokens_in, out_tokens, on_token, callback_context);
-    }
-
-    /// The system-prefix hint controls the single-GPU prefix cache, which PP2
-    /// does not use. Keep the OpenAI API shape identical and report zero cached
-    /// tokens.
-    pub fn generate_with_hint(
-        self: *PP2Engine,
-        prompt: []const i32,
-        system_prefix_hint: u32,
-        max_new_tokens_in: u32,
-        num_drafts_in: u32,
-        out_tokens: []i32,
-        on_token: ?engine_mod.TokenCallbackFn,
-        callback_context: ?*anyopaque,
-    ) engine_mod.GenerateStats {
-        _ = system_prefix_hint;
-        return self.generate(prompt, max_new_tokens_in, num_drafts_in, out_tokens, on_token, callback_context);
+        return self.generate_with_hint(prompt, 0, max_new_tokens_in, num_drafts_in, out_tokens, on_token, callback_context);
     }
 
     pub fn generate_pp2(
@@ -348,6 +424,20 @@ pub const PP2Engine = struct {
         on_token: ?engine_mod.TokenCallbackFn,
         callback_context: ?*anyopaque,
     ) engine_mod.GenerateStats {
+        return self.generate_with_hint(prompt, 0, max_new_tokens_in, 0, out_tokens, on_token, callback_context);
+    }
+
+    pub fn generate_with_hint(
+        self: *PP2Engine,
+        prompt: []const i32,
+        system_prefix_hint: u32,
+        max_new_tokens_in: u32,
+        num_drafts_in: u32,
+        out_tokens: []i32,
+        on_token: ?engine_mod.TokenCallbackFn,
+        callback_context: ?*anyopaque,
+    ) engine_mod.GenerateStats {
+        _ = num_drafts_in;
         var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         tiger.assert(self.initialized);
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
@@ -360,9 +450,47 @@ pub const PP2Engine = struct {
 
         const prompt_len: u32 = @intCast(prompt.len);
         var current_position: i32 = 0;
+        var start_pos: u32 = 0;
+        var update_session = true;
+        const prefill_start_ns: u64 = tiger.clock_monotonic_ns();
+        const now_ns = tiger.clock_monotonic_ns();
 
-        self.engines[0].reset();
-        self.engines[1].reset();
+        if (self.prefix_cache_enabled) {
+            const last_used_ns = self.prefix_last_used_ns;
+            self.prefix_last_used_ns = now_ns;
+            if (prefix_policy.cacheExpired(now_ns, last_used_ns, prefix_idle_ns)) {
+                self.invalidate_prefix_cache();
+            }
+            const common = prefix_policy.commonPrefix(self.prefix_session_tokens[0..self.prefix_session_len], prompt);
+            const side_request = self.prefix_session_len >= 1024 and common < 512 and prompt_len + max_new_tokens + 16 <= 4096;
+            if (side_request) {
+                update_session = false;
+                self.engines[0].reset();
+                self.engines[1].reset();
+            } else {
+                for (&self.prefix_checkpoints) |*ckpt| {
+                    if (ckpt.valid and ckpt.pos > common) ckpt.valid = false;
+                }
+                var positions: [prefix_checkpoint_count]u32 = @splat(0);
+                var valid: [prefix_checkpoint_count]bool = @splat(false);
+                for (&self.prefix_checkpoints, 0..) |ckpt, slot| {
+                    positions[slot] = ckpt.pos;
+                    valid[slot] = ckpt.valid;
+                }
+                self.engines[0].reset();
+                self.engines[1].reset();
+                if (prefix_policy.bestCheckpoint(positions, valid, common)) |slot| {
+                    start_pos = self.restore_prefix_checkpoint(slot);
+                    stats.cached_tokens = start_pos;
+                } else if (common == 0) {
+                    self.invalidate_prefix_cache();
+                }
+            }
+        } else {
+            self.engines[0].reset();
+            self.engines[1].reset();
+        }
+        current_position = @intCast(start_pos);
 
         // The final GPU owns the LM head and sampling state.
         const cfg_h: cuda.CSampleConfig = .{
@@ -380,13 +508,19 @@ pub const PP2Engine = struct {
             self.engines[1].stream,
         ));
 
-        const prefill_start_ns: u64 = tiger.clock_monotonic_ns();
+        const targets = prefix_policy.checkpointTargets(prompt_len, system_prefix_hint);
         var first_tok: i32 = 0;
-        var pi: u32 = 0;
+        var pi: u32 = start_pos;
         while (pi < prompt_len) {
             const remaining: u32 = prompt_len - pi;
-            const is_final_chunk: bool = (remaining <= constants.mtp_block_size_max);
-            const batch: u32 = if (is_final_chunk) remaining else constants.mtp_block_size_max;
+            const is_final_chunk: bool = remaining <= constants.mtp_block_size_max;
+            var batch: u32 = if (is_final_chunk) remaining else constants.mtp_block_size_max;
+            if (self.prefix_cache_enabled and update_session) {
+                for (targets) |target| {
+                    if (target > pi and target < prompt_len and target - pi < batch) batch = target - pi;
+                }
+            }
+            tiger.assert(batch > 0);
             self.prepare_batch_inputs(prompt[pi .. pi + batch], current_position);
             self.run_forward(@intCast(batch), is_final_chunk);
 
@@ -401,12 +535,22 @@ pub const PP2Engine = struct {
             }
             pi += batch;
             current_position += @intCast(batch);
+            if (self.prefix_cache_enabled and update_session) {
+                for (targets, 0..) |target, slot| {
+                    if (target > 0 and target == pi and target < prompt_len) self.save_prefix_checkpoint(slot, pi);
+                }
+            }
+        }
+        if (self.prefix_cache_enabled and update_session) {
+            @memcpy(self.prefix_session_tokens[start_pos..prompt_len], prompt[start_pos..prompt_len]);
+            self.prefix_session_len = prompt_len;
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
 
         if (out_tokens.len > 0) out_tokens[0] = first_tok;
         stats.generated_tokens = 1;
         stats.last_token_id = first_tok;
+        if (update_session) self.append_prefix_token(first_tok);
         if (on_token) |cb| {
             if (!cb(callback_context.?, first_tok)) return stats;
         }
@@ -432,6 +576,7 @@ pub const PP2Engine = struct {
             if (out_tokens.len > 0) out_tokens[stats.generated_tokens] = next_tok;
             stats.generated_tokens += 1;
             stats.last_token_id = next_tok;
+            if (update_session) self.append_prefix_token(next_tok);
             if (on_token) |cb| {
                 if (!cb(callback_context.?, next_tok)) break;
             }
@@ -497,20 +642,32 @@ pub const PP2Engine = struct {
         const ranges = pp2.segment_ranges(&self.engines[0].schedule);
         var ri: usize = 0;
         while (ri < ranges.len) : (ri += 1) {
-            const range = ranges[ri];
+            const range = ranges.items[ri];
             const eng = &self.engines[range.device];
             tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(eng.device_id)));
             const is_last_range: bool = (ri + 1 == ranges.len);
-            _ = eng.record_segment(
-                batch_size,
-                range.begin,
-                range.end,
-                false,
-                compute_lm_head and is_last_range,
-            );
+
+            // The reverse 6/12/6 middle segment is entirely device-local and
+            // has fixed B=1 decode shapes. Replay it as one graph; prefill
+            // batches still use the ordinary per-visit path.
+            const graph_segment = self.use_graphs and batch_size == 1 and
+                pp2.getLayout() == .middle12_reverse and
+                range.device == 0 and range.begin == 6 and range.end == 42;
+            if (graph_segment) {
+                eng.ensure_segment_graph(range.begin, range.end);
+                eng.launch_segment_graph();
+            } else {
+                _ = eng.record_segment(
+                    batch_size,
+                    range.begin,
+                    range.end,
+                    false,
+                    compute_lm_head and is_last_range,
+                );
+            }
 
             if (!is_last_range) {
-                const next_range = ranges[ri + 1];
+                const next_range = ranges.items[ri + 1];
                 self.transfer_state(
                     eng,
                     &self.engines[next_range.device],
@@ -536,7 +693,7 @@ pub const PP2Engine = struct {
         next_begin: u32,
         transition_index: usize,
     ) void {
-        tiger.assert(transition_index < transition_event_count);
+        tiger.assert(transition_index < self.transition_count);
         const batch: usize = @intCast(batch_size);
         const state_bytes: usize = batch * constants.hidden_dim * 4;
         const half_bytes: usize = batch * constants.hidden_dim * 2;
@@ -565,9 +722,10 @@ pub const PP2Engine = struct {
         self.peer_copy(dst.residual, src.residual, state_bytes, dst_device, src_device, stream);
 
         // Boundary depth-norm outputs from the source device's segment-end
-        // fused kernel: begin 12 -> attn_in + half copy; begins 24/36 ->
-        // mlp_in. Partial rides along for the block-start attention post.
-        if (next_begin == 12) {
+        // fused kernel. Segment begins 6/12/42 consume attn_in; begins 24/36
+        // consume mlp_in. Partial rides along for the block-start attention
+        // post.
+        if (next_begin == 6 or next_begin == 12 or next_begin == 42) {
             self.peer_copy(dst.attn_in[0], src.attn_in[0], state_bytes, dst_device, src_device, stream);
             self.peer_copy(dst.attn_in_h[0], src.attn_in_h[0], half_bytes, dst_device, src_device, stream);
             self.peer_copy(dst.partial, src.partial, state_bytes, dst_device, src_device, stream);

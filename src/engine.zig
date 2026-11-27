@@ -168,6 +168,12 @@ pub const Engine = struct {
     verify_b8_graph_exec: ?*anyopaque = null,
     adaptive_graph: ?*anyopaque = null,
     adaptive_graph_threshold: f32 = -1.0,
+    // PP2 device-local segment graph. The reverse 6/12/6 layout captures the
+    // entire 36-visit repeated block in one graph, so one launch replays what
+    // would otherwise be several hundred kernel submissions.
+    segment_graph_exec: ?*anyopaque = null,
+    segment_graph_begin: u32 = 0,
+    segment_graph_end: u32 = 0,
     spec_threshold: f32 = 0.80,
     use_prompt_lookup: bool = true,
     prefill_b8_graph_exec: [2]?*anyopaque = .{ null, null },
@@ -519,6 +525,10 @@ pub const Engine = struct {
         if (self.draft_graph_exec) |g| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(g));
         if (self.verify_b8_graph_exec) |g| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(g));
         if (self.adaptive_graph) |g| tiger.assert_cuda(cuda.squid_adaptive_graph_destroy(g));
+        if (self.segment_graph_exec) |g| {
+            tiger.assert_cuda(cuda.squid_cuda_graph_destroy(g));
+            self.segment_graph_exec = null;
+        }
         for (&self.prefill_b8_graph_exec) |*g| {
             if (g.*) |exec| tiger.assert_cuda(cuda.squid_cuda_graph_destroy(exec));
             g.* = null;
@@ -600,10 +610,18 @@ pub const Engine = struct {
         self.prefix_cache = .{};
     }
 
+    fn owns_visit(self: *const Engine, vi: u32) bool {
+        if (self.owner_device) |owner| {
+            return pp2.device_for_layer(self.schedule[vi].physical_layer) == owner;
+        }
+        return true;
+    }
+
     fn compute_local_state_bytes(self: *const Engine) usize {
         var total: usize = 0;
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
             if (!self.schedule[vi].is_global) {
                 total += 2 * @as(usize, @intCast(self.kv_cap[vi])) * constants.kv_dim * 2;
             }
@@ -636,6 +654,7 @@ pub const Engine = struct {
         var total: usize = 0;
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
             if (self.schedule[vi].is_global) {
                 total += 2 * sz.data + 2 * sz.scale;
             }
@@ -646,14 +665,41 @@ pub const Engine = struct {
         return total;
     }
 
+    pub fn prefix_checkpoint_bytes(self: *const Engine, token_count: u32) usize {
+        return self.compute_local_state_bytes() + self.compute_global_kv_prefix_bytes(token_count);
+    }
+
+    /// Save both recurrent/local state and the global-KV prefix for PP2 host checkpoints.
+    pub fn save_prefix_checkpoint(self: *Engine, dst: []u8, pos: u32) void {
+        tiger.assert(pos > 0 and pos <= self.context_tokens_max and dst.len >= self.prefix_checkpoint_bytes(pos));
+        const local_bytes = self.compute_local_state_bytes();
+        self.save_local_state_bytes(dst[0..local_bytes]);
+        self.copy_global_kv_prefix(dst[local_bytes..], pos, true);
+    }
+
+    /// Restore both recurrent/local state and the global-KV prefix for PP2 host checkpoints.
+    pub fn restore_prefix_checkpoint(self: *Engine, src: []const u8, pos: u32) void {
+        tiger.assert(pos > 0 and pos <= self.context_tokens_max and src.len >= self.prefix_checkpoint_bytes(pos));
+        const local_bytes = self.compute_local_state_bytes();
+        self.restore_local_state_bytes(src[0..local_bytes]);
+        self.copy_global_kv_prefix(src[local_bytes..], pos, false);
+    }
+
     fn save_local_state_checkpoint(self: *Engine, slot_idx: usize, pos: u32) void {
         tiger.assert(self.prefix_cache.enabled and slot_idx < prefix_checkpoint_count);
         const ckpt = &self.prefix_cache.checkpoints[slot_idx];
-        const dst = ckpt.data;
+        self.save_local_state_bytes(ckpt.data);
+        ckpt.pos = pos;
+        ckpt.valid = true;
+    }
+
+    fn save_local_state_bytes(self: *Engine, dst: []u8) void {
+        tiger.assert(dst.len >= self.compute_local_state_bytes());
         var off: usize = 0;
 
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
             if (!self.schedule[vi].is_global) {
                 const kv_bytes: usize = @as(usize, @intCast(self.kv_cap[vi])) * constants.kv_dim * 2;
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), self.k_cache[vi].?, kv_bytes, self.stream));
@@ -687,21 +733,24 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(dst[off..].ptr), @ptrCast(fr), fr_bytes, self.stream));
             off += fr_bytes;
         }
-        tiger.assert(off == self.prefix_cache.local_state_bytes);
+        tiger.assert(off == self.compute_local_state_bytes());
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
-        ckpt.pos = pos;
-        ckpt.valid = true;
     }
 
     fn restore_local_state_checkpoint(self: *Engine, slot_idx: usize) void {
         tiger.assert(self.prefix_cache.enabled and slot_idx < prefix_checkpoint_count);
         const ckpt = &self.prefix_cache.checkpoints[slot_idx];
         tiger.assert(ckpt.valid);
-        const src = ckpt.data;
+        self.restore_local_state_bytes(ckpt.data);
+    }
+
+    fn restore_local_state_bytes(self: *Engine, src: []const u8) void {
+        tiger.assert(src.len >= self.compute_local_state_bytes());
         var off: usize = 0;
 
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
             if (!self.schedule[vi].is_global) {
                 const kv_bytes: usize = @as(usize, @intCast(self.kv_cap[vi])) * constants.kv_dim * 2;
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_cache[vi].?, @ptrCast(src[off..].ptr), kv_bytes, self.stream));
@@ -735,38 +784,43 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(fr), @ptrCast(src[off..].ptr), fr_bytes, self.stream));
             off += fr_bytes;
         }
-        tiger.assert(off == self.prefix_cache.local_state_bytes);
+        tiger.assert(off == self.compute_local_state_bytes());
     }
 
     fn copy_global_kv_shield(self: *Engine, token_count: u32, save_d2h: bool) void {
         tiger.assert(self.prefix_cache.enabled and token_count > 0 and token_count <= side_shield_max_tokens);
-        const buf = self.prefix_cache.side_shield_buf;
+        self.copy_global_kv_prefix(self.prefix_cache.side_shield_buf, token_count, save_d2h);
+    }
+
+    fn copy_global_kv_prefix(self: *Engine, buf: []const u8, token_count: u32, save_d2h: bool) void {
+        tiger.assert(token_count > 0 and token_count <= self.context_tokens_max and buf.len >= self.compute_global_kv_prefix_bytes(token_count));
         const sz = global_kv_bytes_for_tokens(self.kv_format, token_count);
         var off: usize = 0;
 
         var vi: u32 = 0;
         while (vi < constants.visit_count) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
             if (!self.schedule[vi].is_global) continue;
             if (save_d2h) {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_cache[vi].?, sz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.k_cache[vi].?, sz.data, self.stream));
                 off += sz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_cache[vi].?, sz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.v_cache[vi].?, sz.data, self.stream));
                 off += sz.data;
                 if (sz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.k_scale[vi].?, sz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.k_scale[vi].?, sz.scale, self.stream));
                     off += sz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.v_scale[vi].?, sz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.v_scale[vi].?, sz.scale, self.stream));
                     off += sz.scale;
                 }
             } else {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_cache[vi].?, @ptrCast(buf[off..].ptr), sz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_cache[vi].?, @ptrCast(@constCast(buf[off..].ptr)), sz.data, self.stream));
                 off += sz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_cache[vi].?, @ptrCast(buf[off..].ptr), sz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_cache[vi].?, @ptrCast(@constCast(buf[off..].ptr)), sz.data, self.stream));
                 off += sz.data;
                 if (sz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_scale[vi].?, @ptrCast(buf[off..].ptr), sz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.k_scale[vi].?, @ptrCast(@constCast(buf[off..].ptr)), sz.scale, self.stream));
                     off += sz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_scale[vi].?, @ptrCast(buf[off..].ptr), sz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.v_scale[vi].?, @ptrCast(@constCast(buf[off..].ptr)), sz.scale, self.stream));
                     off += sz.scale;
                 }
             }
@@ -775,25 +829,25 @@ pub const Engine = struct {
             const ds_tokens: u32 = @min(token_count, @as(u32, @intCast(self.ds_kv_cap[1])));
             const dsz = global_kv_bytes_for_tokens(self.kv_format, ds_tokens);
             if (save_d2h) {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_cache[1].?, dsz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.ds_k_cache[1].?, dsz.data, self.stream));
                 off += dsz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_cache[1].?, dsz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.ds_v_cache[1].?, dsz.data, self.stream));
                 off += dsz.data;
                 if (dsz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_k_scale[1].?, dsz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.ds_k_scale[1].?, dsz.scale, self.stream));
                     off += dsz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(buf[off..].ptr), self.ds_v_scale[1].?, dsz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(@constCast(buf[off..].ptr)), self.ds_v_scale[1].?, dsz.scale, self.stream));
                     off += dsz.scale;
                 }
             } else {
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_cache[1].?, @ptrCast(buf[off..].ptr), dsz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_cache[1].?, @ptrCast(@constCast(buf[off..].ptr)), dsz.data, self.stream));
                 off += dsz.data;
-                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[1].?, @ptrCast(buf[off..].ptr), dsz.data, self.stream));
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_cache[1].?, @ptrCast(@constCast(buf[off..].ptr)), dsz.data, self.stream));
                 off += dsz.data;
                 if (dsz.scale > 0) {
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_scale[1].?, @ptrCast(buf[off..].ptr), dsz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_k_scale[1].?, @ptrCast(@constCast(buf[off..].ptr)), dsz.scale, self.stream));
                     off += dsz.scale;
-                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_scale[1].?, @ptrCast(buf[off..].ptr), dsz.scale, self.stream));
+                    tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(self.ds_v_scale[1].?, @ptrCast(@constCast(buf[off..].ptr)), dsz.scale, self.stream));
                     off += dsz.scale;
                 }
             }
@@ -1127,7 +1181,7 @@ pub const Engine = struct {
                         &ds_ks_const,
                         &ds_vs_const,
                         &self.ds_kv_cap,
-                        @intFromEnum(self.kv_format),
+                        @backingInt(self.kv_format),
                         self.split_buf,
                         self.ds_f_ring.?,
                         self.ds_ws,
@@ -1501,7 +1555,7 @@ pub const Engine = struct {
                     self.v_cache[vi].?,
                     self.k_scale[vi],
                     self.v_scale[vi],
-                    @intFromEnum(self.kv_format),
+                    @backingInt(self.kv_format),
                     self.kv_cap[vi],
                     self.p_ctrl_d,
                     self.p_w_f16,
@@ -1516,7 +1570,7 @@ pub const Engine = struct {
                     self.v_cache[vi].?,
                     self.k_scale[vi],
                     self.v_scale[vi],
-                    @intFromEnum(self.kv_format),
+                    @backingInt(self.kv_format),
                     self.p_attn_gated_h,
                     self.kv_cap[vi],
                     0,
@@ -1559,7 +1613,7 @@ pub const Engine = struct {
                         self.v_cache[vi].?,
                         null,
                         null,
-                        @intFromEnum(constants.KVFormat.bf16),
+                        @backingInt(constants.KVFormat.bf16),
                         offset_f16_ptr(self.p_attn_gated_h, off * constants.query_dim),
                         self.kv_cap[vi],
                         constants.swa_window_tokens,
@@ -1664,7 +1718,7 @@ pub const Engine = struct {
                 lw.router_nvfp4
             else
                 .{
-                    .kind = @intFromEnum(constants.WeightKind.bf16),
+                    .kind = @backingInt(constants.WeightKind.bf16),
                     .rows = constants.expert_count,
                     .cols = constants.hidden_dim,
                     .data = lw.router_w,
@@ -1791,7 +1845,7 @@ pub const Engine = struct {
                     &self.ds_k_scale,
                     &self.ds_v_scale,
                     &self.ds_kv_cap,
-                    @intFromEnum(self.kv_format),
+                    @backingInt(self.kv_format),
                     self.ds_f_ring.?,
                     self.ds_mix,
                     self.ds_kv,
@@ -2059,6 +2113,21 @@ pub const Engine = struct {
             cuda.squid_launch_embed_norm(w.embed.?, w.embed_norm.?, self.d_tokens, self.hidden, batch_size, self.stream);
         }
 
+        // A segment that starts exactly at the first loop layer (reverse
+        // 6/12/6) enters after the source device already ran the fused
+        // boundary kernel, so the ordinary prev_mlp_pending branch never runs
+        // on this device. Baseline captures the loop-entry hidden into
+        // `prelude` inside that branch; do the equivalent copy here or pass 1
+        // restarts from stale `mlp_in`.
+        if (segment_begin == constants.loop_start_layer) {
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2d_async(
+                @ptrCast(self.prelude),
+                @ptrCast(self.hidden),
+                b_usize * constants.hidden_dim * 4,
+                self.stream,
+            ));
+        }
+
         var block_count: i32 = pp2.segment_initial_block_count(segment_begin);
         var has_prior: bool = pp2.segment_initial_has_prior(segment_begin);
         var prev_mlp_pending: bool = false;
@@ -2099,7 +2168,7 @@ pub const Engine = struct {
 
             const distinct_inputs: bool = v.is_global or use_prior;
             const partial_dst: ?[*]f32 = if (l % constants.block_layer_count == 0) self.partial else null;
-            const use_half_dense: bool = (lw.w_qrgs.kind != @intFromEnum(constants.WeightKind.bf16));
+            const use_half_dense: bool = (lw.w_qrgs.kind != @backingInt(constants.WeightKind.bf16));
 
             var n0: ?*const anyopaque = null;
             var n1: ?*const anyopaque = null;
@@ -2199,7 +2268,7 @@ pub const Engine = struct {
                 );
             }
 
-            if (vi == 12 or vi == 24 or vi == 36) {
+            if (vi == 6 or vi == 12 or vi == 18 or vi == 24 or vi == 36 or vi == 42) {
                 self.debug_print_entry_state(vi, batch_size, block_count);
             }
 
@@ -2264,9 +2333,9 @@ pub const Engine = struct {
             const in_kh = if (distinct_inputs) self.attn_in_h[1] else self.attn_in_h[0];
             const in_vh = if (distinct_inputs) self.attn_in_h[2] else self.attn_in_h[0];
 
-            if (lw.w_qrgs.kind == @intFromEnum(constants.WeightKind.nvfp4)) {
+            if (lw.w_qrgs.kind == @backingInt(constants.WeightKind.nvfp4)) {
                 cuda.squid_launch_qkvrg_fused(&lw.w_qrgs, &lw.w_k, &lw.w_v, in_qh, in_kh, in_vh, self.qrgs, self.k_proj, self.v_proj, batch_size, self.stream);
-            } else if (lw.w_qrgs.kind == @intFromEnum(constants.WeightKind.fp8)) {
+            } else if (lw.w_qrgs.kind == @backingInt(constants.WeightKind.fp8)) {
                 cuda.squid_launch_linear_h(&lw.w_qrgs, in_qh, self.qrgs, batch_size, 0, self.stream);
                 cuda.squid_launch_linear_h(&lw.w_k, in_kh, self.k_proj, batch_size, 0, self.stream);
                 cuda.squid_launch_linear_h(&lw.w_v, in_vh, self.v_proj, batch_size, 0, self.stream);
@@ -2295,7 +2364,7 @@ pub const Engine = struct {
                     self.v_cache[vi].?,
                     self.k_scale[vi],
                     self.v_scale[vi],
-                    @intFromEnum(self.kv_format),
+                    @backingInt(self.kv_format),
                     self.kv_cap[vi],
                     batch_size,
                     self.d_pos,
@@ -2328,7 +2397,7 @@ pub const Engine = struct {
                 self.v_cache[vi].?,
                 self.k_scale[vi],
                 self.v_scale[vi],
-                if (v.is_global) @intFromEnum(self.kv_format) else @intFromEnum(constants.KVFormat.bf16),
+                if (v.is_global) @backingInt(self.kv_format) else @backingInt(constants.KVFormat.bf16),
                 self.split_buf,
                 if (use_half_dense) null else self.attn_gated,
                 if (use_half_dense) self.attn_gated_h else null,
@@ -2460,7 +2529,7 @@ pub const Engine = struct {
                 const nlw: *const weights_mod.LayerWeights = &w.layers[nl];
                 const n_use_prior: bool = nv.is_loop and pp2.segment_initial_has_prior(segment_end);
                 const n_distinct: bool = nv.is_global or n_use_prior;
-                const n_use_half_dense: bool = (nlw.w_qrgs.kind != @intFromEnum(constants.WeightKind.bf16));
+                const n_use_half_dense: bool = (nlw.w_qrgs.kind != @backingInt(constants.WeightKind.bf16));
 
                 var n0: ?*const anyopaque = null;
                 var n1: ?*const anyopaque = null;
@@ -2585,7 +2654,7 @@ pub const Engine = struct {
                     &self.ds_k_scale,
                     &self.ds_v_scale,
                     &self.ds_kv_cap,
-                    @intFromEnum(self.kv_format),
+                    @backingInt(self.kv_format),
                     self.ds_f_ring.?,
                     self.ds_mix,
                     self.ds_kv,
@@ -2619,7 +2688,7 @@ pub const Engine = struct {
                 &self.ds_k_scale,
                 &self.ds_v_scale,
                 &self.ds_kv_cap,
-                @intFromEnum(self.kv_format),
+                @backingInt(self.kv_format),
                 self.ds_f_ring.?,
                 self.ds_mix,
                 self.ds_kv,
@@ -2638,6 +2707,37 @@ pub const Engine = struct {
         cuda.squid_launch_inc_pos_and_copy_tok(self.d_pos, &self.d_tokens[0], &self.d_next_tokens[0], self.stream);
         tiger.assert_cuda(cuda.squid_cuda_graph_end_instantiate(self.stream, &self.b1_graph_exec));
         tiger.assert(self.b1_graph_exec != null);
+    }
+
+    /// Capture a device-local PP2 segment, used for the reverse 6/12/6 middle
+    /// block (visits 6..42). The caller must only request this for a segment
+    /// wholly owned by this engine and with fixed batch 1 decode shapes.
+    pub fn ensure_segment_graph(self: *Engine, segment_begin: u32, segment_end: u32) void {
+        if (!self.use_graphs) return;
+        if (self.segment_graph_exec != null) {
+            tiger.assert(self.segment_graph_begin == segment_begin and self.segment_graph_end == segment_end);
+            return;
+        }
+        tiger.assert(segment_begin < segment_end and segment_end <= constants.visit_count);
+        self.segment_graph_begin = segment_begin;
+        self.segment_graph_end = segment_end;
+        tiger.assert_cuda(cuda.squid_cuda_graph_begin(self.stream));
+        const ok = self.record_segment(1, segment_begin, segment_end, false, false);
+        tiger.assert(ok);
+        tiger.assert_cuda(cuda.squid_cuda_graph_end_instantiate(self.stream, &self.segment_graph_exec));
+        tiger.assert(self.segment_graph_exec != null);
+        tiger.print_stdout("[pp2-graph] GPU{d} captured visits {d}..{d}\n", .{ self.device_id, segment_begin, segment_end });
+    }
+
+    pub fn launch_segment_graph(self: *Engine) void {
+        tiger.assert(self.segment_graph_exec != null);
+        tiger.assert_cuda(cuda.squid_cuda_graph_launch(self.segment_graph_exec.?, self.stream));
+    }
+
+    pub fn has_segment_graph(self: *const Engine, segment_begin: u32, segment_end: u32) bool {
+        return self.segment_graph_exec != null and
+            self.segment_graph_begin == segment_begin and
+            self.segment_graph_end == segment_end;
     }
 
     fn ensure_prefill_b8_graph(self: *Engine, commit_dspark: bool) void {
@@ -2671,7 +2771,7 @@ pub const Engine = struct {
             &ds_ks_const,
             &ds_vs_const,
             &self.ds_kv_cap,
-            @intFromEnum(self.kv_format),
+            @backingInt(self.kv_format),
             self.split_buf,
             self.ds_f_ring.?,
             self.ds_ws,
@@ -2706,7 +2806,7 @@ pub const Engine = struct {
                 &ds_ks_const,
                 &ds_vs_const,
                 &self.ds_kv_cap,
-                @intFromEnum(self.kv_format),
+                @backingInt(self.kv_format),
                 self.split_buf,
                 self.ds_f_ring.?,
                 self.ds_ws,

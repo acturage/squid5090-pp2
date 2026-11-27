@@ -4,6 +4,7 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 const engine_mod = @import("engine.zig");
+const pp2 = @import("pp2.zig");
 const pp2_engine_mod = @import("pp2_engine.zig");
 const server_mod = @import("server.zig");
 const tiger = @import("tiger.zig");
@@ -49,6 +50,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var use_graphs: bool = true;
     var use_prompt_lookup: bool = true;
     var pp2_enabled: bool = false;
+    var pp2_layout: pp2.Layout = .split_12_12;
     var embed_on_host: bool = false;
     var raw_prompt: bool = false;
     var raw_thinking: bool = false;
@@ -127,6 +129,20 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             use_graphs = false;
         } else if (std.mem.eql(u8, arg, "--pp2")) {
             pp2_enabled = true;
+        } else if (std.mem.eql(u8, arg, "--pp2-layout") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            const layout_arg = std.mem.span(argv[arg_i]);
+            if (std.mem.eql(u8, layout_arg, "12:12") or std.mem.eql(u8, layout_arg, "12-12")) {
+                pp2_layout = .split_12_12;
+            } else if (std.mem.eql(u8, layout_arg, "reverse") or
+                std.mem.eql(u8, layout_arg, "6:12:6") or
+                std.mem.eql(u8, layout_arg, "middle12_reverse"))
+            {
+                pp2_layout = .middle12_reverse;
+            } else {
+                tiger.print_stderr("--pp2-layout expects 12:12 or reverse\n", .{});
+                return 1;
+            }
         } else if (std.mem.eql(u8, arg, "--no-prompt-lookup")) {
             use_prompt_lookup = false;
         } else if (std.mem.eql(u8, arg, "--raw")) {
@@ -243,7 +259,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             tiger.print_stdout("[pp2] MTP disabled for the correctness prototype (requested {d})\n", .{mtp});
             mtp = 0;
         }
-        use_graphs = false;
+        pp2.setLayout(pp2_layout);
+        // 12/12 has six ownership segments and no device-local repeat block;
+        // only the reverse middle-12 layout captures the 36-visit graph.
+        use_graphs = use_graphs and pp2_layout == .middle12_reverse;
         embed_on_host = true;
     }
 
@@ -252,7 +271,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var pp2_engine: pp2_engine_mod.PP2Engine = .{};
 
     if (pp2_enabled) {
-        if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host)) return 1;
+        if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host, use_graphs)) return 1;
         pp2_engine.sample_params = .{
             .temperature = temperature,
             .top_p = top_p,

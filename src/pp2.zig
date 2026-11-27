@@ -1,5 +1,13 @@
 // Pipeline-parallel (PP2) ownership helpers for Inkling-2-Mini.
-// The first correctness prototype owns physical layers 0..11 on GPU0 and 12..23 on GPU1.
+//
+// two layouts are supported:
+//   split_12_12:       GPU0 layers 0..11, GPU1 layers 12..23 (six segments)
+//   middle12_reverse:  GPU0 layers 6..17, GPU1 layers 0..5 and 18..23 (three
+//                      segments; the 36-visit repeated block is GPU0-local)
+//
+// The layout is process-global because weight loading, engine allocation and
+// segment scheduling must all agree on the same ownership map. It is set once
+// from main before any model tensor is uploaded.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -7,6 +15,30 @@ const tiger = @import("tiger.zig");
 
 pub const device_count: u32 = 2;
 pub const split_layer: u32 = 12;
+pub const loop_begin_layer: u32 = constants.loop_start_layer;
+pub const loop_end_layer: u32 = constants.loop_end_layer;
+
+pub const Layout = enum {
+    split_12_12,
+    middle12_reverse,
+
+    pub fn name(self: Layout) []const u8 {
+        return switch (self) {
+            .split_12_12 => "12:12",
+            .middle12_reverse => "6:12:6-reverse",
+        };
+    }
+};
+
+var active_layout: Layout = .split_12_12;
+
+pub fn setLayout(layout: Layout) void {
+    active_layout = layout;
+}
+
+pub fn getLayout() Layout {
+    return active_layout;
+}
 
 pub const VisitRange = struct {
     begin: u32,
@@ -14,14 +46,23 @@ pub const VisitRange = struct {
     device: u32,
 };
 
+pub const SegmentRanges = struct {
+    items: [6]VisitRange = undefined,
+    len: usize = 0,
+};
+
 pub fn device_for_layer(physical_layer: u32) u32 {
     tiger.assert(physical_layer < constants.layer_count);
-    return if (physical_layer < split_layer) 0 else 1;
+    return switch (active_layout) {
+        .split_12_12 => if (physical_layer < split_layer) 0 else 1,
+        // The repeated middle block runs on GPU0; the two six-layer shells
+        // run on GPU1. This is the thermal-direction reverse of 6/12/6.
+        .middle12_reverse => if (physical_layer >= loop_begin_layer and physical_layer < loop_end_layer) 0 else 1,
+    };
 }
 
-pub fn segment_ranges(schedule: *const [constants.visit_count]constants.VisitInfo) [6]VisitRange {
-    var ranges: [6]VisitRange = undefined;
-    var range_idx: u32 = 0;
+pub fn segment_ranges(schedule: *const [constants.visit_count]constants.VisitInfo) SegmentRanges {
+    var ranges: SegmentRanges = .{};
     var begin: u32 = 0;
     var current_device: u32 = device_for_layer(schedule[0].physical_layer);
 
@@ -29,15 +70,22 @@ pub fn segment_ranges(schedule: *const [constants.visit_count]constants.VisitInf
     while (vi < constants.visit_count) : (vi += 1) {
         const next_device: u32 = device_for_layer(schedule[vi].physical_layer);
         if (next_device != current_device) {
-            ranges[range_idx] = .{ .begin = begin, .end = vi, .device = current_device };
-            range_idx += 1;
+            tiger.assert(ranges.len < ranges.items.len);
+            ranges.items[ranges.len] = .{ .begin = begin, .end = vi, .device = current_device };
+            ranges.len += 1;
             begin = vi;
             current_device = next_device;
         }
     }
-    ranges[range_idx] = .{ .begin = begin, .end = constants.visit_count, .device = current_device };
-    range_idx += 1;
-    tiger.assert(range_idx == 6);
+    tiger.assert(ranges.len < ranges.items.len);
+    ranges.items[ranges.len] = .{ .begin = begin, .end = constants.visit_count, .device = current_device };
+    ranges.len += 1;
+
+    const expected: usize = switch (active_layout) {
+        .split_12_12 => 6,
+        .middle12_reverse => 3,
+    };
+    tiger.assert(ranges.len == expected);
     return ranges;
 }
 
@@ -64,8 +112,15 @@ pub fn transition_payload_bytes(batch_size: u32) struct { g0_to_g1: usize, g1_to
 pub fn segment_initial_block_count(segment_begin: u32) i32 {
     return switch (segment_begin) {
         0 => 0,
+        // begin 6 is the first loop layer after the prelude's layer-0 block
+        // boundary; begin 42 is layer 18 after the third pass's two block
+        // boundaries. Both are new PP2 segment entries in the reverse layout.
+        6, 18, 30 => 1,
         12, 24, 36 => 2,
-        18, 30 => 1,
+        // Layer 18 follows the third pass, whose layer-6 and layer-12 block
+        // boundaries have both already been written (the pass-start reset to
+        // 1 happens only at layer 6).
+        42 => 3,
         else => unreachable,
     };
 }
@@ -91,24 +146,41 @@ pub fn owns_layer(owner_device: ?u32, layer_idx: u32) bool {
     return device_for_layer(layer_idx) == owner;
 }
 
-/// Embed lookup + embed_norm run only in segment 0 (GPU0).
+/// Embed lookup + embed_norm run in whichever device starts the first visit.
 pub fn owns_embed(owner_device: ?u32) bool {
-    return owner_device == null or owner_device.? == 0;
+    if (owner_device == null) return true;
+    const embed_owner: u32 = switch (active_layout) {
+        .split_12_12 => 0,
+        .middle12_reverse => 1,
+    };
+    return owner_device.? == embed_owner;
 }
 
-/// Unembed, final_norm, and output_query run only in the final segment (GPU1).
+/// Unembed, final_norm, and output_query run on the device that executes the
+/// final visit. Both supported layouts end on GPU1.
 pub fn owns_lm_head(owner_device: ?u32) bool {
     return owner_device == null or owner_device.? == 1;
 }
 
-/// GPU0's segment-end fused kernel computes the next segment's first-visit
-/// depth-norm; the pass-0 entry (layer 12, no use_prior) needs that layer's
-/// attn_norm on GPU0 even though GPU1 owns layer 12.
+/// The source device's segment-end fused kernel computes the next segment's
+/// first-visit depth-norm, so it needs the next layer's attn_norm even when the
+/// next layer itself belongs to the other GPU.
+///   12/12: GPU0 ends at layer 11, next is layer 12.
+///   reverse 6/12/6: GPU1 ends at layer 5, next is layer 6.
 pub fn loads_boundary_norm(owner_device: ?u32, layer_idx: u32) bool {
-    return owner_device != null and owner_device.? == 0 and layer_idx == split_layer;
+    const owner = owner_device orelse return false;
+    return switch (active_layout) {
+        .split_12_12 => owner == 0 and layer_idx == split_layer,
+        // Both reverse boundaries need the next layer's attn_norm on the
+        // SOURCE device: GPU1 ends at layer 5 (next layer 6), GPU0 ends at
+        // layer 17 (next layer 18). The destination owns the full layer.
+        .middle12_reverse => (owner == 1 and layer_idx == loop_begin_layer) or
+            (owner == 0 and layer_idx == loop_end_layer),
+    };
 }
 
 test "12/12 ownership splits the 48 visits into six balanced segments" {
+    setLayout(.split_12_12);
     const schedule = constants.build_visit_schedule();
     const ranges = segment_ranges(&schedule);
 
@@ -119,15 +191,16 @@ test "12/12 ownership splits the 48 visits into six balanced segments" {
         .{ .begin = 24, .end = 30, .device = 1 },
         .{ .begin = 30, .end = 36, .device = 0 },
         .{ .begin = 36, .end = 48, .device = 1 },
-    }, &ranges);
+    }, ranges.items[0..ranges.len]);
 }
 
 test "12/12 ownership has five transitions and balanced global/local visits" {
+    setLayout(.split_12_12);
     const schedule = constants.build_visit_schedule();
     const ranges = segment_ranges(&schedule);
 
     var transitions: usize = 0;
-    for (ranges[1..]) |_| transitions += 1;
+    for (ranges.items[1..ranges.len]) |_| transitions += 1;
 
     var globals = [_]u32{ 0, 0 };
     var locals = [_]u32{ 0, 0 };
@@ -139,6 +212,35 @@ test "12/12 ownership has five transitions and balanced global/local visits" {
     try std.testing.expectEqual(@as(usize, 5), transitions);
     try std.testing.expectEqual([_]u32{ 4, 4 }, globals);
     try std.testing.expectEqual([_]u32{ 20, 20 }, locals);
+}
+
+test "reverse 6/12/6 puts the 36-visit loop on GPU0 and makes two transitions" {
+    setLayout(.middle12_reverse);
+    const schedule = constants.build_visit_schedule();
+    const ranges = segment_ranges(&schedule);
+
+    try std.testing.expectEqualSlices(VisitRange, &[_]VisitRange{
+        .{ .begin = 0, .end = 6, .device = 1 },
+        .{ .begin = 6, .end = 42, .device = 0 },
+        .{ .begin = 42, .end = 48, .device = 1 },
+    }, ranges.items[0..ranges.len]);
+
+    var globals = [_]u32{ 0, 0 };
+    var locals = [_]u32{ 0, 0 };
+    for (schedule) |v| {
+        const dev = device_for_layer(v.physical_layer);
+        if (v.is_global) globals[dev] += 1 else locals[dev] += 1;
+    }
+    try std.testing.expectEqual([_]u32{ 6, 2 }, globals);
+    try std.testing.expectEqual([_]u32{ 30, 10 }, locals);
+
+    try std.testing.expectEqual(@as(i32, 1), segment_initial_block_count(6));
+    try std.testing.expectEqual(@as(i32, 3), segment_initial_block_count(42));
+    try std.testing.expect(!segment_initial_has_prior(6));
+    try std.testing.expect(segment_initial_has_prior(42));
+    try std.testing.expect(entry_depth_norm_precomputed(6));
+    try std.testing.expect(entry_depth_norm_precomputed(42));
+    setLayout(.split_12_12);
 }
 
 test "conservative decode state payload is activation-sized, not KV-sized" {
@@ -154,8 +256,8 @@ test "conservative decode state payload is activation-sized, not KV-sized" {
 
 pub fn segment_initial_has_prior(segment_begin: u32) bool {
     return switch (segment_begin) {
-        0, 12 => false,
-        18, 24, 30, 36 => true,
+        0, 6, 12 => false,
+        18, 24, 30, 36, 42 => true,
         else => unreachable,
     };
 }
@@ -197,6 +299,7 @@ test "fused boundary entries are exactly the pending-post segment begins" {
 }
 
 test "weight ownership partitions the layers with one boundary extra" {
+    setLayout(.split_12_12);
     // Full load owns everything.
     try std.testing.expect(owns_layer(null, 0) and owns_layer(null, 23));
     // 12/12 split: GPU0 owns 0..11, GPU1 owns 12..23.
@@ -213,4 +316,18 @@ test "weight ownership partitions the layers with one boundary extra" {
     try std.testing.expect(!loads_boundary_norm(1, 12));
     try std.testing.expect(!loads_boundary_norm(0, 13) and !loads_boundary_norm(0, 11));
     try std.testing.expect(!loads_boundary_norm(null, 12));
+
+    // Reverse 6/12/6: embed moves to GPU1, the LM head stays on GPU1, and
+    // GPU1's segment-end kernel needs layer 6's attn_norm.
+    setLayout(.middle12_reverse);
+    try std.testing.expect(owns_layer(0, 6) and owns_layer(0, 17));
+    try std.testing.expect(!owns_layer(0, 5) and !owns_layer(0, 18));
+    try std.testing.expect(owns_layer(1, 0) and owns_layer(1, 23));
+    try std.testing.expect(!owns_embed(0) and owns_embed(1));
+    try std.testing.expect(!owns_lm_head(0) and owns_lm_head(1));
+    try std.testing.expect(loads_boundary_norm(1, 6));
+    try std.testing.expect(loads_boundary_norm(0, 18));
+    try std.testing.expect(!loads_boundary_norm(0, 6));
+    try std.testing.expect(!loads_boundary_norm(1, 18));
+    setLayout(.split_12_12);
 }
