@@ -603,6 +603,16 @@ pub const PP2Engine = struct {
         return stats;
     }
 
+    /// Cold context for a fresh measurement: both devices' KV rings and positions
+    /// are zeroed and the prefix-cache session is dropped. Weights, streams and
+    /// captured graphs are untouched, so this is cheap enough to call in `bench`.
+    pub fn reset_context(self: *PP2Engine) void {
+        tiger.assert(self.initialized);
+        self.engines[0].reset();
+        self.engines[1].reset();
+        self.invalidate_prefix_cache();
+    }
+
     fn prepare_inputs(self: *PP2Engine, token: i32, position: i32) void {
         self.h_token = token;
         self.h_pos = position;

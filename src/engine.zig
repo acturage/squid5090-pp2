@@ -612,6 +612,19 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
     }
 
+    /// Cold context for a fresh measurement: KV rings and positions zeroed and any
+    /// prefix-cache session/checkpoints dropped, without touching weights, streams
+    /// or captured graphs.
+    pub fn reset_context(self: *Engine) void {
+        self.reset();
+        if (self.prefix_cache.enabled) {
+            self.prefix_cache.session_len = 0;
+            self.prefix_cache.session_use_mtp = false;
+            self.prefix_cache.gpu_live_at_pos = -1;
+            for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+        }
+    }
+
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
     /// Stores 4 local-state+ring checkpoints (~193 MiB each) + a 4K-token global-KV side-request shield.
     pub fn enable_prefix_cache(self: *Engine) void {

@@ -436,19 +436,23 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     if (std.mem.eql(u8, command, "bench")) {
         const clamped_runs: usize = @min(@max(runs, 1), bench_runs_max);
-        // 1 warmup run (also captures CUDA Graph)
+        // One throw-away warmup run, which is what captures the CUDA graph. Its
+        // prefill must not be measured, and its leftover context must not make
+        // run 1 look cheaper or dearer than the other runs: reset afterwards.
         if (pp2_enabled) {
             const warm = pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
             if (warm.prompt_exceeds_context) return 1;
+            pp2_engine.reset_context();
         } else {
             const warm = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
             if (warm.prompt_exceeds_context) return 1;
+            engine.reset_context();
         }
 
         var speeds: [bench_runs_max]f64 = undefined;
+        var prefills: [bench_runs_max]f64 = undefined;
         var last_acc: f64 = 0.0;
         var last_dl: f64 = 1.0;
-        var last_prefill: f64 = 0.0;
         var sample_len: usize = 0;
         const sample_tokens = tiger.alloc_host_zeroed(i32, @max(max_tokens, 64));
         defer tiger.free_host_slice(i32, sample_tokens);
@@ -465,35 +469,31 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const acc: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
             const dl: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
             speeds[r] = tps;
+            prefills[r] = st.prefill_ms;
             last_acc = acc;
             last_dl = dl;
-            last_prefill = st.prefill_ms;
             if (r == 0) {
                 sample_len = st.generated_tokens;
                 @memcpy(sample_tokens[0..sample_len], out_tokens_buf[0..sample_len]);
             }
             tiger.print_stdout(
-                "  run {d}/{d}: gen={d} decode={d:.2}ms speed={d:.2} tok/s (acc={d:.1}% dl={d:.2})\n",
-                .{ r + 1, clamped_runs, st.generated_tokens, st.decode_ms, tps, acc, dl },
+                "  run {d}/{d}: gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s (acc={d:.1}% dl={d:.2})\n",
+                .{ r + 1, clamped_runs, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, acc, dl },
             );
         }
 
-        // Insertion sort small runs array (<= 64 elements)
-        var si: usize = 1;
-        while (si < clamped_runs) : (si += 1) {
-            const v = speeds[si];
-            var sj: usize = si;
-            while (sj > 0 and speeds[sj - 1] > v) : (sj -= 1) speeds[sj] = speeds[sj - 1];
-            speeds[sj] = v;
+        const median: f64 = median_of(speeds[0..clamped_runs]);
+        const prefill_median: f64 = median_of(prefills[0..clamped_runs]);
+        var prefill_min: f64 = prefills[0];
+        var prefill_max: f64 = prefills[0];
+        for (prefills[0..clamped_runs]) |pf| {
+            prefill_min = @min(prefill_min, pf);
+            prefill_max = @max(prefill_max, pf);
         }
-        const median: f64 = if (clamped_runs % 2 == 1)
-            speeds[clamped_runs / 2]
-        else
-            0.5 * (speeds[clamped_runs / 2 - 1] + speeds[clamped_runs / 2]);
 
         tiger.print_stdout(
-            "MEDIAN: {d:.2} tok/s | min={d:.2} max={d:.2} | prefill={d:.2}ms | acc={d:.1}% dl={d:.2} | mode={s} mtp={d} graph={d}\n",
-            .{ median, speeds[0], speeds[clamped_runs - 1], last_prefill, last_acc, last_dl, quant_mode.name(), mtp, @as(u8, if (use_graphs) 1 else 0) },
+            "MEDIAN: {d:.2} tok/s | min={d:.2} max={d:.2} | prefill={d:.2}ms prefill_min={d:.2}ms prefill_max={d:.2}ms | acc={d:.1}% dl={d:.2} | mode={s} mtp={d} graph={d}\n",
+            .{ median, speeds[0], speeds[clamped_runs - 1], prefill_median, prefill_min, prefill_max, last_acc, last_dl, quant_mode.name(), mtp, @as(u8, if (use_graphs) 1 else 0) },
         );
         print_token_csv("TOKENS:", sample_tokens[0..sample_len]);
         if (need_tokenizer) print_decoded(&tokenizer, sample_tokens[0..sample_len]);
@@ -502,6 +502,25 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     tiger.print_stderr("Unknown command '{s}'\n", .{command});
     return 1;
+}
+
+/// Median of a small (<= bench_runs_max) sample. Sorts a copy, so callers keep
+/// their run order; odd n takes the middle element, even n the mean of the two.
+fn median_of(values: []f64) f64 {
+    tiger.assert(values.len > 0);
+    var sorted: [bench_runs_max]f64 = undefined;
+    @memcpy(sorted[0..values.len], values);
+    var si: usize = 1;
+    while (si < values.len) : (si += 1) {
+        const v = sorted[si];
+        var sj: usize = si;
+        while (sj > 0 and sorted[sj - 1] > v) : (sj -= 1) sorted[sj] = sorted[sj - 1];
+        sorted[sj] = v;
+    }
+    return if (values.len % 2 == 1)
+        sorted[values.len / 2]
+    else
+        0.5 * (sorted[values.len / 2 - 1] + sorted[values.len / 2]);
 }
 
 fn parse_mode(s: []const u8) constants.QuantMode {
