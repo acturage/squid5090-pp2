@@ -21,6 +21,8 @@ const weights_mod = @import("weights.zig");
 
 const transition_event_count: usize = 5;
 const pp2_prefill_batch_max: u32 = 2048;
+/// Verified-correct ceiling for the batched prefill path (see docs/PREFILL-FINDING.md).
+const pp2_prefill_batched_max_prompt: u32 = 8192;
 const prefix_checkpoint_count: usize = prefix_policy.checkpoint_slots;
 const prefix_idle_ns: u64 = prefix_policy.cache_idle_ns;
 
@@ -538,6 +540,11 @@ pub const PP2Engine = struct {
                 // through the exact per-8 path. Correctness probe first; speed is secondary.
                 chunk &= ~@as(u32, 255);
                 if (chunk < 256) chunk = 0;
+                // SAFETY GATE: batched prefill is verified correct only up to 8,192 prompt
+                // tokens. Above that a second, unresolved defect corrupts the context (at 65,536
+                // it repeats one token forever). Until that is fixed, long prompts take the exact
+                // per-8 path: slow, but correct. A wrong answer is worse than a slow one.
+                if (prompt_len > pp2_prefill_batched_max_prompt) chunk = 0;
                 if (self.prefix_cache_enabled and update_session) {
                     for (targets) |target| {
                         if (target > pi and target < prompt_len and target - pi < chunk) {
