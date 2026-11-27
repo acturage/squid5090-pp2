@@ -83,6 +83,10 @@ full-history bundle. Work happens here; `~/Projects/squid5090-pp2-reverse` stays
 - **One idle sample is not a free box.** The live service restarts; a run started in the gap
   between restarts collides. Require consecutive idle samples, and treat a foreign
   `squid5090 generate|serve|bench` process as busy even at 2 MiB.
+- **A passing parity run is not proof of determinism.** Nine rows of `parity=1` and a
+  512-token token-by-token diff still missed a latent PDL race: the same binary produced three
+  different token streams under load. Compare `tokens_sha1` across >=3 runs in one result set,
+  and treat a single distinct stream as the pass condition.
 - **A parity verdict must name its reference.** Rows carry `ref_sha`; failures carry
   `first_diff` and the compared length, because a bare "False" is undebuggable.
 - **Peak VRAM that jumps mid-run means contamination.** A row whose GPU peak is ~2x the

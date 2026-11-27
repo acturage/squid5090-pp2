@@ -47,14 +47,14 @@ item marked `done` carries its commit. Items marked with a branch are owned by t
 | OPT-040 | P1 | a3-prefill | `src/main.zig:257` | KLD harness and corpus are absent from PP2 | feat/prefill-boundary |
 | OPT-041 | P1 | a3-prefill | `src/pp2_engine.zig:102` | Peer-access enable result is discarded, so a host-staged fallback is invisible | feat/prefill-boundary |
 | OPT-042 | P1 | a3-prefill | `src/engine.zig:2271` | The batched path skips debug_print_entry_state, so per-visit states cannot be diffed against the per-8 path | feat/prefill-boundary |
-| OPT-043 | P1 | a4-attention | `cuda/config.hpp:97` | KV_SPLIT_K=64 is inherited from the 170-SM RTX 5090 and is unquantised for 36 SMs | feat/attn-splits |
-| OPT-044 | P1 | a4-attention | `src/constants.zig:50` | Partial buffer hard-caps total split count at 82, blocking any split-K retune | feat/attn-splits |
-| OPT-045 | P1 | a4-attention | `cuda/kernels_prefill.cu:1390` | Prefill attention has no KV split: grid is 8 x ceil(B/Q_TOK) CTAs | feat/attn-splits |
+| OPT-043 | P1 | a4-attention | `cuda/config.hpp:97` | KV_SPLIT_K=64 is inherited from the 170-SM RTX 5090 and is unquantised for 36 SMs | done 738de32 on feat/attn-splits (S=22) - held, changes numerics |
+| OPT-044 | P1 | a4-attention | `src/constants.zig:50` | Partial buffer hard-caps total split count at 82, blocking any split-K retune | done 24de62c on feat/attn-splits (7.71->3.71 MiB) - held |
+| OPT-045 | P1 | a4-attention | `cuda/kernels_prefill.cu:1390` | Prefill attention has no KV split: grid is 8 x ceil(B/Q_TOK) CTAs | decided: no change - B=2048 is 512 CTAs = 7.1 waves, attn is 2.6-5% of prefill |
 | OPT-046 | P1 | a5-moe | `cuda/kernels_gemv.cu:1518` | moe_down_tc_kernel is register-limited to 1 CTA/SM, so 144 CTAs = exactly 4 waves on 36 SMs | feat/moe-batch-efficiency |
 | OPT-047 | P1 | a5-moe | `cuda/kernels_gemv.cu:1778` | Up-projection grid is not compacted: B*TOP_K slot CTAs, 44% launch-and-return at B=8 | done c766a6c (merged 88418ec) |
 | OPT-048 | P1 | a5-moe | `src/engine.zig:2458` | ExpertGroups is allocated and passed but never populated on the decode path | done 5defbaf (merged 88418ec) |
-| OPT-049 | P1 | a6-pdl-graphs | `cuda/kernels_inkling.cu:2573` | Attention split-K pair is not PDL-launched, so attn_merge's PDL attribute is dead | feat/attn-splits |
-| OPT-050 | P1 | a6-pdl-graphs | `cuda/kernels_gemv.cu:196` | PDL trigger fires at kernel head, before the kernel reads its input or writes its output (ISA-level race) | feat/attn-splits |
+| OPT-049 | P1 | a6-pdl-graphs | `cuda/kernels_inkling.cu:2573` | Attention split-K pair is not PDL-launched, so attn_merge's PDL attribute is dead | done 28cc98a - ported, then found racy, fixed with waits |
+| OPT-050 | P1 | a6-pdl-graphs | `cuda/kernels_gemv.cu:196` | PDL trigger fires at kernel head, before the kernel reads its input or writes its output (ISA-level race) | done 28cc98a - audited; attention pair fixed, 36 other sites safe |
 | OPT-051 | P1 | a6-pdl-graphs | `src/pp2_engine.zig:566` | Per-token D2H + full stream sync is a hard pipeline drain; it is why graphs and PDL cannot show a gain | feat/attn-splits |
 | OPT-052 | P1 | a6-pdl-graphs | `cuda/cuda_abi.cu:470` | No profiler on iron: nsys/ncu absent, so the graph no-op cannot be attributed without a CUPTI shim | feat/attn-splits |
 | OPT-053 | P1 | a7-fusion | `src/engine.zig:2490` | Fold route_logits into mega_attn_post_mlp_in (48 launches + 221 KB/token) | (wave 3) |
