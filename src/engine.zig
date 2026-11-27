@@ -287,6 +287,11 @@ pub const Engine = struct {
     p_sorted_w: [*]f32 = undefined,
     p_moe_act_h: *anyopaque = undefined,
     p_moe_slot_out: [*]f32 = undefined,
+    // PP2 batched-prefill boundary: the next segment must consume the previous
+    // segment's MLP convolution ring even though that visit belongs to the
+    // other GPU. Allocated only for owner-filtered engines.
+    p_boundary_ring: ?[*]f32 = null,
+    p_boundary_mlp_sconv_w: ?*anyopaque = null,
     p_taps: [*]f32 = undefined,
     p_w_f16: *anyopaque = undefined,
     p_ctrl_msg: [*]f32 = undefined,
@@ -491,6 +496,10 @@ pub const Engine = struct {
         self.p_sorted_w = self.arena.alloc_many(f32, pb * constants.top_k_experts);
         self.p_moe_act_h = self.arena.alloc_raw(pb * constants.top_k_experts * constants.intermediate_dim * 2);
         self.p_moe_slot_out = self.arena.alloc_many(f32, pb * constants.top_k_experts * constants.hidden_dim);
+        if (owner_device != null) {
+            self.p_boundary_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
+            self.p_boundary_mlp_sconv_w = self.arena.alloc_raw(constants.conv_tap_count * constants.hidden_dim * 2);
+        }
         self.p_taps = self.arena.alloc_many(f32, 4 * pb * constants.hidden_dim);
         self.p_w_f16 = self.arena.alloc_raw(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2);
         self.p_ctrl_msg = self.arena.alloc_many(f32, pb * constants.hidden_dim);
@@ -504,8 +513,10 @@ pub const Engine = struct {
         // Paired TigerStyle invariant: Pass 1 == Pass 2!
         self.arena.assert_exact_fill();
 
-        // Pre-initialize cuBLAS handle during startup so Chunk 0 prefill pays 0ms cold handle creation.
-        cuda.squid_launch_prefill_warmup_cublas(self.stream);
+        // Single-GPU prefill can warm cuBLAS immediately. PP2 waits until peer
+        // access is enabled and both device contexts exist; creating a handle
+        // before that point made cuBLAS fail on the peer-configured GPU.
+        if (owner_device == null) cuda.squid_launch_prefill_warmup_cublas(self.stream);
 
         const rt_gib: f64 = @as(f64, @floatFromInt(self.arena.capacity_bytes)) / (1024.0 * 1024.0 * 1024.0);
         tiger.print_stdout(
@@ -513,6 +524,11 @@ pub const Engine = struct {
             .{ context_tokens_max, kv_format.name(), rt_gib, self.arena.allocation_count, if (use_graphs) "on" else "off" },
         );
         self.reset();
+    }
+
+    pub fn warmup_prefill_cublas(self: *Engine) void {
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(self.device_id)));
+        cuda.squid_launch_prefill_warmup_cublas(self.stream);
     }
 
     pub fn deinit(self: *Engine) void {
@@ -1334,7 +1350,24 @@ pub const Engine = struct {
     /// Uses cuBLAS FP16 Tensor Cores for dense/router GEMMs and multi-token half2 MoE kernels,
     /// while keeping sconv/attention/depth-norm/dspark_commit 100% exact via 8-token sub-slices.
     fn prefill_chunk_batched(self: *Engine, prompt: []const i32, start_i: u32, chunk_len: u32, commit_dspark: bool) void {
+        self.prefill_chunk_batched_segment(prompt, start_i, chunk_len, commit_dspark, 0, constants.visit_count);
+    }
+
+    /// Batched prefill over an arbitrary visit range. The single-GPU path calls
+    /// it once for 0..48. PP2 calls it once per owned segment, preserving the
+    /// exact per-visit TC operation order; only the pending MLP convolution
+    /// ring and recurrent prefill state cross the device boundary.
+    pub fn prefill_chunk_batched_segment(
+        self: *Engine,
+        prompt: []const i32,
+        start_i: u32,
+        chunk_len: u32,
+        commit_dspark: bool,
+        segment_begin: u32,
+        segment_end: u32,
+    ) void {
         tiger.assert(chunk_len >= 8 and chunk_len <= prefill_batch_max and (chunk_len % 8 == 0));
+        tiger.assert(segment_begin < segment_end and segment_end <= constants.visit_count);
         const w = self.weights.?;
         const b_i32: i32 = @intCast(chunk_len);
         const b_usize: usize = chunk_len;
@@ -1348,13 +1381,15 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.p_pos_vec), @ptrCast(&h_pos_vec), n_sub * @sizeOf(i32), self.stream));
         tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(@ptrCast(self.p_tokens), @ptrCast(prompt[start_i..].ptr), b_usize * @sizeOf(i32), self.stream));
 
-        cuda.squid_launch_embed_norm(w.embed.?, w.embed_norm.?, self.p_tokens, self.p_hidden, b_i32, self.stream);
+        if (segment_begin == 0) {
+            cuda.squid_launch_embed_norm(w.embed.?, w.embed_norm.?, self.p_tokens, self.p_hidden, b_i32, self.stream);
+        }
 
-        var block_count: i32 = 0;
-        var has_prior: bool = false;
-        var prev_mlp_pending: bool = false;
+        var block_count: i32 = if (segment_begin == 0) 0 else pp2.segment_initial_block_count(segment_begin);
+        var has_prior: bool = pp2.segment_initial_has_prior(segment_begin);
+        var prev_mlp_pending: bool = segment_begin != 0;
 
-        const prof_on: bool = (tiger.getenv("SQUID_PROF_PREFILL") != null and start_i == 0);
+        const prof_on: bool = (tiger.getenv("SQUID_PROF_PREFILL") != null and start_i == 0 and segment_begin == 0);
         var t_pre: u64 = 0;
         var t_dense: u64 = 0;
         var t_attn: u64 = 0;
@@ -1366,8 +1401,8 @@ pub const Engine = struct {
             break :blk tiger.clock_monotonic_ns();
         } else 0;
 
-        var vi: u32 = 0;
-        while (vi < constants.visit_count) : (vi += 1) {
+        var vi: u32 = segment_begin;
+        while (vi < segment_end) : (vi += 1) {
             const v = self.schedule[vi];
             const l: u32 = v.physical_layer;
             const lw: *const weights_mod.LayerWeights = &w.layers[l];
@@ -1394,11 +1429,19 @@ pub const Engine = struct {
             if (prev_mlp_pending) {
                 const prev_lw: *const weights_mod.LayerWeights = &w.layers[self.schedule[vi - 1].physical_layer];
                 const abl = ablation_slice(w, true, vi - 1);
+                const prev_ring: [*]f32 = if (vi == segment_begin and segment_begin != 0)
+                    self.p_boundary_ring.?
+                else
+                    self.mlp_ring[vi - 1];
+                const prev_sconv_w: *const anyopaque = if (vi == segment_begin and segment_begin != 0)
+                    self.p_boundary_mlp_sconv_w.?
+                else
+                    prev_lw.mlp_sconv_w.?;
                 cuda.squid_launch_prefill_sconv_post_res(
                     self.p_moe_slot_out,
                     1,
-                    prev_lw.mlp_sconv_w.?,
-                    self.mlp_ring[vi - 1],
+                    prev_sconv_w,
+                    prev_ring,
                     self.p_residual,
                     self.p_hidden,
                     if (capture_prelude) self.p_prelude else null,
@@ -1791,68 +1834,71 @@ pub const Engine = struct {
             }
         }
 
-        // Visit 47 final MLP post + DSpark commit
-        const last_lw = &w.layers[self.schedule[constants.visit_count - 1].physical_layer];
-        const last_mlp_abl = ablation_slice(w, true, constants.visit_count - 1);
-        cuda.squid_launch_prefill_sconv_post_res(
-            self.p_moe_slot_out,
-            1,
-            last_lw.mlp_sconv_w.?,
-            self.mlp_ring[constants.visit_count - 1],
-            self.p_residual,
-            self.p_hidden,
-            null,
-            null,
-            null,
-            0,
-            0,
-            b_i32,
-            &self.p_pos_vec[0],
-            last_mlp_abl.r,
-            last_mlp_abl.d,
-            last_mlp_abl.p,
-            self.stream,
-        );
-        cuda.squid_launch_fused_depth_norm(
-            self.p_hidden,
-            null,
-            self.p_blocks,
-            block_count,
-            w.output_query,
-            w.final_norm,
-            null,
-            null,
-            self.p_mlp_normed,
-            null,
-            null,
-            null,
-            null,
-            null,
-            1,
-            b_i32,
-            self.stream,
-        );
-        if (commit_dspark) {
-            cuda.squid_launch_prefill_copy_taps(self.p_mlp_normed, self.p_taps, 3, b_i32, self.stream);
-            s = 0;
-            while (s < n_sub) : (s += 1) {
-                const d_pos_sub: *const i32 = &self.p_pos_vec[s];
-                cuda.squid_launch_dspark_commit(
-                    &w.dspark,
-                    self.p_taps + (s * 4) * 8 * constants.hidden_dim,
-                    &self.ds_k_cache,
-                    &self.ds_v_cache,
-                    &self.ds_k_scale,
-                    &self.ds_v_scale,
-                    &self.ds_kv_cap,
-                    @backingInt(self.kv_format),
-                    self.ds_f_ring.?,
-                    self.ds_mix,
-                    self.ds_kv,
-                    8,
-                    d_pos_sub,
-                    self.stream,
-                );
+        // Visit 47 final MLP post + DSpark commit. Only the segment that ends
+        // the schedule owns the final norm / LM-head preparation.
+        if (segment_end == constants.visit_count) {
+            const last_lw = &w.layers[self.schedule[constants.visit_count - 1].physical_layer];
+            const last_mlp_abl = ablation_slice(w, true, constants.visit_count - 1);
+            cuda.squid_launch_prefill_sconv_post_res(
+                self.p_moe_slot_out,
+                1,
+                last_lw.mlp_sconv_w.?,
+                self.mlp_ring[constants.visit_count - 1],
+                self.p_residual,
+                self.p_hidden,
+                null,
+                null,
+                null,
+                0,
+                0,
+                b_i32,
+                &self.p_pos_vec[0],
+                last_mlp_abl.r,
+                last_mlp_abl.d,
+                last_mlp_abl.p,
+                self.stream,
+            );
+            cuda.squid_launch_fused_depth_norm(
+                self.p_hidden,
+                null,
+                self.p_blocks,
+                block_count,
+                w.output_query,
+                w.final_norm,
+                null,
+                null,
+                self.p_mlp_normed,
+                null,
+                null,
+                null,
+                null,
+                null,
+                1,
+                b_i32,
+                self.stream,
+            );
+            if (commit_dspark) {
+                cuda.squid_launch_prefill_copy_taps(self.p_mlp_normed, self.p_taps, 3, b_i32, self.stream);
+                s = 0;
+                while (s < n_sub) : (s += 1) {
+                    const d_pos_sub: *const i32 = &self.p_pos_vec[s];
+                    cuda.squid_launch_dspark_commit(
+                        &w.dspark,
+                        self.p_taps + (s * 4) * 8 * constants.hidden_dim,
+                        &self.ds_k_cache,
+                        &self.ds_v_cache,
+                        &self.ds_k_scale,
+                        &self.ds_v_scale,
+                        &self.ds_kv_cap,
+                        @backingInt(self.kv_format),
+                        self.ds_f_ring.?,
+                        self.ds_mix,
+                        self.ds_kv,
+                        8,
+                        d_pos_sub,
+                        self.stream,
+                    );
+                }
             }
         }
         if (prof_on) {
@@ -2966,6 +3012,10 @@ fn compute_runtime_vram_bytes(
     total += 3 * tiger.align_up_u64(pb * constants.top_k_experts * 4, a); // p_sorted_tok, p_sorted_slot, p_sorted_w
     total += tiger.align_up_u64(pb * constants.top_k_experts * constants.intermediate_dim * 2, a); // p_moe_act_h
     total += tiger.align_up_u64(pb * constants.top_k_experts * constants.hidden_dim * 4, a); // p_moe_slot_out
+    if (owner_device != null) {
+        total += tiger.align_up_u64(constants.sconv_ring_slots * constants.hidden_dim * 4, a); // p_boundary_ring
+        total += tiger.align_up_u64(constants.conv_tap_count * constants.hidden_dim * 2, a); // p_boundary_mlp_sconv_w
+    }
     total += tiger.align_up_u64(4 * pb * constants.hidden_dim * 4, a); // p_taps
     total += tiger.align_up_u64(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2, a); // p_w_f16
     total += tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_ctrl_msg

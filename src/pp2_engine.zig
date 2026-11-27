@@ -20,6 +20,7 @@ const tiger = @import("tiger.zig");
 const weights_mod = @import("weights.zig");
 
 const transition_event_count: usize = 5;
+const pp2_prefill_batch_max: u32 = 2048;
 const prefix_checkpoint_count: usize = prefix_policy.checkpoint_slots;
 const prefix_idle_ns: u64 = prefix_policy.cache_idle_ns;
 
@@ -100,6 +101,11 @@ pub const PP2Engine = struct {
         // below still asserts the actual transfer path.
         _ = cuda.squid_cuda_device_enable_peer_access(0, 1);
         _ = cuda.squid_cuda_device_enable_peer_access(1, 0);
+
+        var warm_device: u32 = 0;
+        while (warm_device < pp2.device_count) : (warm_device += 1) {
+            self.engines[warm_device].warmup_prefill_cublas();
+        }
 
         var transition_idx: usize = 0;
         const schedule = constants.build_visit_schedule();
@@ -513,6 +519,32 @@ pub const PP2Engine = struct {
         var pi: u32 = start_pos;
         while (pi < prompt_len) {
             const remaining: u32 = prompt_len - pi;
+
+            // Fast Tensor Core / multi-token MoE prefill across both owners.
+            // Leave at least one token for the exact LM-head chunk.
+            if (tiger.getenv("SQUID_NO_TC_PREFILL") == null and remaining > 32) {
+                var chunk: u32 = @min(pp2_prefill_batch_max, (remaining - 1) & ~@as(u32, 7));
+                if (self.prefix_cache_enabled and update_session) {
+                    for (targets) |target| {
+                        if (target > pi and target < prompt_len and target - pi < chunk) {
+                            const until_target = target - pi;
+                            chunk = if (until_target >= 32 and until_target % 8 == 0) until_target else 0;
+                        }
+                    }
+                }
+                if (chunk >= 32) {
+                    self.run_prefill_chunk_batched(prompt[pi .. pi + chunk], current_position, chunk);
+                    pi += chunk;
+                    current_position += @intCast(chunk);
+                    if (self.prefix_cache_enabled and update_session) {
+                        for (targets, 0..) |target, slot| {
+                            if (target > 0 and target == pi and target < prompt_len) self.save_prefix_checkpoint(slot, pi);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             const is_final_chunk: bool = remaining <= constants.mtp_block_size_max;
             var batch: u32 = if (is_final_chunk) remaining else constants.mtp_block_size_max;
             if (self.prefix_cache_enabled and update_session) {
@@ -685,6 +717,99 @@ pub const PP2Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_event_record(self.release_event, self.engines[1].stream));
     }
 
+    fn run_prefill_chunk_batched(
+        self: *PP2Engine,
+        prompt_chunk: []const i32,
+        position: i32,
+        batch_size: u32,
+    ) void {
+        tiger.assert(prompt_chunk.len >= batch_size and batch_size >= 32 and batch_size <= pp2_prefill_batch_max);
+        tiger.assert(batch_size % 8 == 0);
+        const ranges = pp2.segment_ranges(&self.engines[0].schedule);
+
+        var device: u32 = 0;
+        while (device < pp2.device_count) : (device += 1) {
+            tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device)));
+            tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.engines[device].stream, self.release_event));
+        }
+
+        var ri: usize = 0;
+        while (ri < ranges.len) : (ri += 1) {
+            const range = ranges.items[ri];
+            const eng = &self.engines[range.device];
+            tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(eng.device_id)));
+            eng.current_position = position;
+            eng.prefill_chunk_batched_segment(
+                prompt_chunk,
+                0,
+                batch_size,
+                false,
+                range.begin,
+                range.end,
+            );
+
+            if (ri + 1 < ranges.len) {
+                const next_range = ranges.items[ri + 1];
+                self.transfer_prefill_state(
+                    eng,
+                    &self.engines[next_range.device],
+                    batch_size,
+                    range.end - 1,
+                    ri,
+                );
+            }
+        }
+
+        // Final segment is on GPU1. Gate the next chunk / decode pass until it
+        // has finished reading the shared prefill buffers.
+        tiger.assert_cuda(cuda.squid_cuda_set_device(1));
+        tiger.assert_cuda(cuda.squid_cuda_event_record(self.release_event, self.engines[1].stream));
+    }
+
+    fn transfer_prefill_state(
+        self: *PP2Engine,
+        src: *engine_mod.Engine,
+        dst: *engine_mod.Engine,
+        batch_size: u32,
+        last_visit: u32,
+        transition_index: usize,
+    ) void {
+        tiger.assert(transition_index < self.transition_count);
+        tiger.assert(dst.p_boundary_ring != null);
+        const batch: usize = @intCast(batch_size);
+        const state_bytes: usize = batch * constants.hidden_dim * 4;
+        const block_bytes: usize = batch * 4 * constants.hidden_dim * 4;
+        const moe_slot_bytes: usize = batch * constants.top_k_experts * constants.hidden_dim * 4;
+        const ring_bytes: usize = constants.sconv_ring_slots * constants.hidden_dim * 4;
+        const sconv_w_bytes: usize = constants.conv_tap_count * constants.hidden_dim * 2;
+
+        const event: ?*anyopaque = self.transition_events[transition_index];
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(src.device_id)));
+        const dst_device: i32 = @intCast(dst.device_id);
+        const src_device: i32 = @intCast(src.device_id);
+        const stream = src.stream;
+
+        self.peer_copy(dst.p_hidden, src.p_hidden, state_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_blocks, src.p_blocks, block_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_residual, src.p_residual, state_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_moe_slot_out, src.p_moe_slot_out, moe_slot_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_saved, src.p_saved, state_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_prior_last, src.p_prior_last, state_bytes, dst_device, src_device, stream);
+        self.peer_copy(dst.p_boundary_ring.?, src.mlp_ring[last_visit], ring_bytes, dst_device, src_device, stream);
+        self.peer_copy(
+            dst.p_boundary_mlp_sconv_w.?,
+            self.weights[src.device_id].layers[last_visit].mlp_sconv_w.?,
+            sconv_w_bytes,
+            dst_device,
+            src_device,
+            stream,
+        );
+
+        tiger.assert_cuda(cuda.squid_cuda_event_record(event, stream));
+        tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(dst.device_id)));
+        tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(dst.stream, event));
+    }
+
     fn transfer_state(
         self: *PP2Engine,
         src: *engine_mod.Engine,
@@ -751,13 +876,17 @@ pub const PP2Engine = struct {
         stream: ?*anyopaque,
     ) void {
         _ = self;
-        tiger.assert_cuda(cuda.squid_cuda_memcpy_peer_async(
+        const rc = cuda.squid_cuda_memcpy_peer_async(
             @ptrCast(dst),
             dst_device,
             @ptrCast(src),
             src_device,
             bytes,
             stream,
-        ));
+        );
+        if (rc != 0) {
+            std.debug.print("peer_copy failed rc={d} dst_dev={d} src_dev={d} bytes={d}\n", .{ rc, dst_device, src_device, bytes });
+        }
+        tiger.assert_cuda(rc);
     }
 };

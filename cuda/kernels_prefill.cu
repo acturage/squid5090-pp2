@@ -19,19 +19,35 @@ namespace squid {
 
 namespace {
 
-static cublasHandle_t g_cublas = nullptr;
+static cublasHandle_t g_cublas[8] = {};
 
 static cublasHandle_t get_cublas(cudaStream_t stream) {
-    if (!g_cublas) {
-        cublasStatus_t st = cublasCreate(&g_cublas);
+    int device = 0;
+    cudaGetDevice(&device);
+    if (device < 0 || device >= 8) {
+        fprintf(stderr, "cublas invalid device: %d\n", device);
+        std::exit(1);
+    }
+    if (!g_cublas[device]) {
+        cublasStatus_t st = cublasCreate(&g_cublas[device]);
         if (st != CUBLAS_STATUS_SUCCESS) {
             fprintf(stderr, "cublasCreate failed: %d\n", (int)st);
             std::exit(1);
         }
-        cublasSetMathMode(g_cublas, CUBLAS_DEFAULT_MATH);
+        cublasSetMathMode(g_cublas[device], CUBLAS_DEFAULT_MATH);
+        fprintf(stderr, "cublasCreate dev=%d handle=%p\n", device, (void*)g_cublas[device]);
     }
-    cublasSetStream(g_cublas, stream);
-    return g_cublas;
+    cudaError_t q = cudaStreamQuery(stream);
+    if (q != cudaSuccess && q != cudaErrorNotReady) {
+        fprintf(stderr, "cublas stream query failed: %d (%s) dev=%d stream=%p\n",
+            (int)q, cudaGetErrorString(q), device, (void*)stream);
+    }
+    cublasStatus_t stream_status = cublasSetStream(g_cublas[device], stream);
+    if (stream_status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "cublasSetStream failed: %d dev=%d handle=%p stream=%p\n",
+            (int)stream_status, device, (void*)g_cublas[device], (void*)stream);
+    }
+    return g_cublas[device];
 }
 
 __global__ void p_f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
@@ -1303,7 +1319,17 @@ void launch_prefill_gemm_h(
         y, CUDA_R_32F, w.rows,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "cublasGemmEx failed: %d (N=%d B=%d K=%d)\n", (int)st, w.rows, B, w.cols);
+        int dev = -1;
+        cudaGetDevice(&dev);
+        cudaPointerAttributes ax{}, aw{}, ay{}, ad{};
+        cudaPointerGetAttributes(&ax, x_h);
+        cudaPointerGetAttributes(&aw, w_f16_scratch);
+        cudaPointerGetAttributes(&ay, y);
+        cudaPointerGetAttributes(&ad, w.data);
+        fprintf(stderr,
+            "cublasGemmEx failed: %d (dev=%d N=%d B=%d K=%d) x_dev=%d w_dev=%d y_dev=%d src_dev=%d x_type=%d w_type=%d\n",
+            (int)st, dev, w.rows, B, w.cols,
+            ax.device, aw.device, ay.device, ad.device, (int)ax.type, (int)aw.type);
         std::exit(1);
     }
 }
