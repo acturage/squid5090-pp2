@@ -35,7 +35,7 @@ probe() {
   out=$(ssh -o BatchMode=yes -o ConnectTimeout=15 iron '
     printf "svc=%s\n" "$(systemctl --user is-active inkling-squid-pp2.service 2>/dev/null || echo unknown)"
     printf "gpu=%s\n" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | paste -sd" " -)"
-    printf "procs=%s\n" "$(pgrep -f "[z]ig-out/bin/squid5090" | wc -l)"
+    printf "procs=%s\n" "$(pgrep -f "[z]ig-out/bin/squid5090 (generate|serve|bench)" | wc -l)"
   ' 2>/dev/null) || return 1
   SVC=$(printf '%s\n' "$out" | sed -n 's/^svc=//p')
   local g; g=$(printf '%s\n' "$out" | sed -n 's/^gpu=//p')

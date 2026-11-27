@@ -720,7 +720,7 @@ cmd_run() {
   # a false parity failure; make that visible instead of mysterious.
   local _lay _rf _age
   for _lay in ${LAYOUTS//,/ }; do
-    _rf="$HERE/refs/$(ref_key A "$_lay")"
+    _rf="$HERE/refs/$(printf 'parity_A_%s_mtp0.tokens' "$_lay")"
     if [ -f "$_rf" ]; then
       _age=$(( $(date +%s) - $(stat -c %Y "$_rf") ))
       log "ref A/$_lay: sha=$(sha1sum "$_rf" | cut -d' ' -f1 | cut -c1-8) age=${_age}s ids=$(sed 's/^TOKENS:[[:space:]]*//' "$_rf" | tr ',' '\n' | grep -c .)"
