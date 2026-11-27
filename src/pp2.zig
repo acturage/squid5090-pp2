@@ -98,6 +98,10 @@ pub fn transition_payload_bytes(batch_size: u32) struct { g0_to_g1: usize, g1_to
     // GPU0 -> GPU1: hidden, saved, prior_last, residual, blocks, plus the
     // boundary depth-norm outputs (attn_in or mlp_in, its half copy, partial)
     // produced by the segment-end fused kernel.
+    // NOT counted here: the optional MTP tap copy (2 * B * HIDDEN * 4 bytes on
+    // the GPU0 -> GPU1 transition that enters visit 42), which only exists when
+    // the DSpark drafter is enabled and is deliberately kept out of the
+    // always-on decode payload contract below.
     const g0_to_g1: usize = 6 * state_bytes + half_bytes + block_bytes;
     // GPU1 -> GPU0: hidden, blocks, residual. The next loop pass computes
     // prior_last from hidden before resetting hidden from prelude.

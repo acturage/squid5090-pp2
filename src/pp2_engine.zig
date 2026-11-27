@@ -755,6 +755,9 @@ pub const PP2Engine = struct {
         const state_bytes: usize = batch * constants.hidden_dim * 4;
         const half_bytes: usize = batch * constants.hidden_dim * 2;
         const block_bytes: usize = batch * 4 * constants.hidden_dim * 4;
+        // Only meaningful when the receiving engine can actually be fed; a
+        // drafter-less GPU1 must not be sent tap rows it will never read.
+        const mtp: bool = self.num_drafts > 0 and dst.drafter_ready();
 
         const event: ?*anyopaque = self.transition_events[transition_index];
         // Peer copies ride the SOURCE stream, ordered after the segment-end
@@ -774,6 +777,31 @@ pub const PP2Engine = struct {
         if (src_device == 0) {
             self.peer_copy(dst.saved, src.saved, state_bytes, dst_device, src_device, stream);
             self.peer_copy(dst.prior_last, src.prior_last, state_bytes, dst_device, src_device, stream);
+        }
+        // MTP taps, and the only transfer path for them.
+        //
+        // Where each of the four taps is produced:
+        //   tap 0 — visit 5 (physical layer 5, GPU1): engine.zig:2259-2261,
+        //           pre_tap_out of squid_launch_mega_mlp_post_next_depth_norm
+        //           runs inside segment 0, i.e. already on GPU1.
+        //   tap 1 — visit 23 (physical layer 11, GPU0): engine.zig:2262-2263.
+        //   tap 2 — visit 41 (physical layer 17, GPU0): engine.zig:2264-2265.
+        //   tap 3 — post-final_norm end of model, GPU1: engine.zig:2721.
+        // Both GPU0 taps are written before visit 42 begins, so they ride the
+        // existing GPU0->GPU1 transition that is already event-ordered after
+        // this segment: ONE contiguous copy of taps[1..2] (2*B*HIDDEN*4 bytes
+        // = 36,864 B at B=2, 147,456 B at B=8), no second transfer path and no
+        // extra synchronisation. Source and destination share the
+        // [4, B, HIDDEN] layout, so this lands straight into dst.taps + 1 row.
+        if (mtp and src_device == 0 and next_begin == 42) {
+            self.peer_copy(
+                dst.taps + batch * constants.hidden_dim,
+                src.taps + batch * constants.hidden_dim,
+                2 * state_bytes,
+                dst_device,
+                src_device,
+                stream,
+            );
         }
         self.peer_copy(dst.blocks, src.blocks, block_bytes, dst_device, src_device, stream);
         self.peer_copy(dst.residual, src.residual, state_bytes, dst_device, src_device, stream);
