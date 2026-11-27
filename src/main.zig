@@ -14,6 +14,9 @@ const weights_mod = @import("weights.zig");
 
 const bench_runs_max: usize = 64;
 const cli_tokens_max: usize = 1_048_576;
+/// Hard ceiling for a `--tokens-file` payload. A full 1M-token CSV is ~8 MiB, so
+/// this only stops absurd inputs; the buffer itself is sized from the file.
+const tokens_file_bytes_max: usize = 64 * 1024 * 1024;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
@@ -221,6 +224,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const prompt_ids_buf = tiger.alloc_host_zeroed(i32, cli_tokens_max);
     defer tiger.free_host_slice(i32, prompt_ids_buf);
     var prompt_len: usize = 0;
+    var token_overflow: bool = false;
 
     if (prompt_text.len > 0 and !has_tokens_arg) {
         var scratch = tokenizer_mod.TokenizerScratch.init();
@@ -237,16 +241,58 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         prompt_len = tokenizer.encode_into(input_slice, true, &scratch, prompt_ids_buf);
     } else {
         if (tokens_file.len > 0) {
-            const file_buf = tiger.alloc_host_zeroed(u8, 8 * 1024 * 1024);
+            // Size the read buffer from the file itself: a fixed buffer used to
+            // drop the tail of any token CSV over its length, silently.
+            const file_bytes = file_size_bytes(tokens_file) orelse {
+                tiger.print_stderr("Failed to open --tokens-file '{s}'\n", .{tokens_file});
+                return 1;
+            };
+            if (file_bytes == 0) {
+                tiger.print_stderr("--tokens-file '{s}' is empty\n", .{tokens_file});
+                return 1;
+            }
+            if (file_bytes > tokens_file_bytes_max) {
+                tiger.print_stderr(
+                    "--tokens-file '{s}' is {d} bytes; the ceiling is {d} bytes (~{d} tokens)\n",
+                    .{ tokens_file, file_bytes, tokens_file_bytes_max, cli_tokens_max },
+                );
+                return 1;
+            }
+            const file_buf = tiger.alloc_host_zeroed(u8, file_bytes);
             defer tiger.free_host_slice(u8, file_buf);
             const loaded = read_file_into(tokens_file, file_buf) orelse {
                 tiger.print_stderr("Failed to read --tokens-file '{s}'\n", .{tokens_file});
                 return 1;
             };
-            prompt_len = parse_csv_tokens(loaded, prompt_ids_buf);
+            if (loaded.len != file_bytes) {
+                tiger.print_stderr(
+                    "--tokens-file '{s}' changed while reading ({d} of {d} bytes); refusing to use a partial token list\n",
+                    .{ tokens_file, loaded.len, file_bytes },
+                );
+                return 1;
+            }
+            prompt_len = parse_csv_tokens(loaded, prompt_ids_buf, &token_overflow);
         } else {
-            prompt_len = parse_csv_tokens(tokens_csv, prompt_ids_buf);
+            prompt_len = parse_csv_tokens(tokens_csv, prompt_ids_buf, &token_overflow);
         }
+    }
+
+    if (token_overflow) {
+        tiger.print_stderr(
+            "Token list exceeds the {d}-token CLI buffer; refusing to truncate the prompt\n",
+            .{cli_tokens_max},
+        );
+        return 1;
+    }
+
+    // A prompt >= ctx cannot generate even one token; every engine path would
+    // otherwise return empty stats, which reads as a successful zero-token run.
+    if (prompt_len >= ctx) {
+        tiger.print_stderr(
+            "prompt_tokens={d} does not fit in --ctx={d}; prefill needs prompt_tokens < ctx\n",
+            .{ prompt_len, ctx },
+        );
+        return 1;
     }
 
     if (ablation_path.len > 0 and !model_name_explicit) {
@@ -462,20 +508,42 @@ fn parse_mode(s: []const u8) constants.QuantMode {
     @panic("Invalid quantization mode");
 }
 
-fn parse_csv_tokens(csv: []const u8, out: []i32) usize {
+fn parse_csv_tokens(csv: []const u8, out: []i32, overflow: *bool) usize {
+    overflow.* = false;
     var count: usize = 0;
     var pos: usize = 0;
-    while (pos < csv.len and count < out.len) {
+    var digits: usize = 0;
+    while (pos < csv.len) {
         while (pos < csv.len and (csv[pos] == ',' or csv[pos] == ' ' or csv[pos] == '\n' or csv[pos] == '\r' or csv[pos] == '\t')) : (pos += 1) {}
         if (pos >= csv.len) break;
         const start = pos;
         while (pos < csv.len and csv[pos] != ',' and csv[pos] != ' ' and csv[pos] != '\n' and csv[pos] != '\r' and csv[pos] != '\t') : (pos += 1) {}
         if (std.fmt.parseInt(i32, csv[start..pos], 10)) |v| {
-            out[count] = v;
-            count += 1;
+            digits += 1;
+            if (count < out.len) {
+                out[count] = v;
+                count += 1;
+            }
         } else |_| {}
     }
+    // Valid integers beyond the destination buffer mean the caller was about to
+    // run a silently shortened prompt; report it instead of returning `count`.
+    overflow.* = digits > out.len;
     return count;
+}
+
+/// Byte length of `path`, or null if it cannot be opened or seeked.
+fn file_size_bytes(path: []const u8) ?usize {
+    var pz: [1024]u8 = undefined;
+    if (path.len == 0 or path.len >= pz.len) return null;
+    @memcpy(pz[0..path.len], path);
+    pz[path.len] = 0;
+    const fd = tiger.open(@ptrCast(&pz), tiger.O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = tiger.close(fd);
+    const end = tiger.lseek(fd, 0, tiger.SEEK_END);
+    if (end < 0) return null;
+    return @intCast(end);
 }
 
 fn read_file_into(path: []const u8, buf: []u8) ?[]const u8 {
