@@ -446,6 +446,12 @@ struct CGpuProps {
     char name[64];
 };
 
+int32_t squid_cuda_device_count(int32_t* out) {
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    *out = n;
+    return (int32_t)e;
+}
 int32_t squid_cuda_gpu_props(int32_t device, struct CGpuProps* out) {
     if (out == nullptr) return (int32_t)cudaErrorInvalidValue;
     cudaDeviceProp p{};
@@ -462,8 +468,18 @@ int32_t squid_cuda_gpu_props(int32_t device, struct CGpuProps* out) {
     out->shared_mem_per_block = (int64_t)p.sharedMemPerBlock;
     out->l2_bytes = (int32_t)p.l2CacheSize;
     out->mem_bus_width = p.memoryBusWidth;
-    out->mem_clock_khz = p.memoryClockRate;
-    out->clock_khz = p.clockRate;
+    // CUDA 13 removed cudaDeviceProp::memoryClockRate / clockRate; the attributes remain.
+    int attr = 0;
+    if (cudaDeviceGetAttribute(&attr, cudaDevAttrMemoryClockRate, static_cast<int>(device)) == cudaSuccess) {
+        out->mem_clock_khz = attr;
+    } else {
+        out->mem_clock_khz = 0;
+    }
+    if (cudaDeviceGetAttribute(&attr, cudaDevAttrClockRate, static_cast<int>(device)) == cudaSuccess) {
+        out->clock_khz = attr;
+    } else {
+        out->clock_khz = 0;
+    }
     out->concurrent_kernels = p.concurrentKernels;
     out->async_engine_count = p.asyncEngineCount;
     out->total_global_mem = (int64_t)p.totalGlobalMem;

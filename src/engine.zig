@@ -298,7 +298,7 @@ pub const Engine = struct {
 
     /// Log the queried device properties. Every launch-geometry decision downstream must come
     /// from these numbers; nothing in this engine may assume a 170-SM 5090.
-    fn logGpuProfile(device_id: u32) void {
+    pub fn logGpuProfile(device_id: u32) void {
         var p: cuda.CGpuProps = .{};
         tiger.assert_cuda(cuda.squid_cuda_gpu_props(@intCast(device_id), &p));
         const name = std.mem.sliceTo(&p.name, 0);

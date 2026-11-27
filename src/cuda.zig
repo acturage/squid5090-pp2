@@ -22,7 +22,7 @@ pub const CGpuProps = extern struct {
     async_engine_count: i32 = 0,
     total_global_mem: i64 = 0,
     shared_mem_per_block: i64 = 0,
-    name: [64]u8 = [_]u8{0} ** 64,
+    name: [64]u8 = undefined,
 };
 
 pub const CSampleConfig = extern struct {
@@ -113,6 +113,7 @@ pub extern "c" fn squid_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyop
 pub extern "c" fn squid_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_device_sync() i32;
 pub extern "c" fn squid_cuda_set_device(device: i32) i32;
+pub extern "c" fn squid_cuda_device_count(out: *i32) i32;
 pub extern "c" fn squid_cuda_gpu_props(device: i32, out: *CGpuProps) i32;
 pub extern "c" fn squid_cuda_device_can_access_peer(out: *i32, device: i32, peer: i32) i32;
 pub extern "c" fn squid_cuda_device_enable_peer_access(device: i32, peer: i32) i32;

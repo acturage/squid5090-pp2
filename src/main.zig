@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const constants = @import("constants.zig");
+const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
 const pp2 = @import("pp2.zig");
 const pp2_engine_mod = @import("pp2_engine.zig");
@@ -152,6 +153,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (std.mem.eql(u8, arg, "--keep-history-thinking")) {
             keep_history_thinking = true;
         }
+    }
+
+    // Hardware discovery only: no weights, no VRAM, works while the box is busy.
+    if (std.mem.eql(u8, command, "gpuid")) {
+        var device_count: i32 = 0;
+        tiger.assert_cuda(cuda.squid_cuda_device_count(&device_count));
+        tiger.print_stdout("[gpuid] visible_devices={d}\n", .{device_count});
+        var dev: i32 = 0;
+        while (dev < device_count) : (dev += 1) engine_mod.Engine.logGpuProfile(@intCast(dev));
+        return 0;
     }
 
     // Fast tokenizer-only diagnostic & benchmark command (no GPU required)
