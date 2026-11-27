@@ -586,6 +586,7 @@ echo \"LOCAL:0 functions: \$(grep -c 'LOCAL:0' $SCRATCH/res-usage.txt || true)\"
 }
 
 cmd_ref() {
+  guard_remote
   mkdir -p "$HERE/refs"
   if [ -n "$REF_BIN" ]; then
     log "reusing reference binary $REF_BIN"
@@ -627,8 +628,15 @@ EOR
       log "DRY reference tokens for A/$layout:"; sed 's/^/    | /' "$refrun" >&2; continue
     fi
     log "reference tokens: A/$layout (128 greedy tokens, eager)"
-    rsh 'bash -s' <"$refrun" >"$ref" 2>/dev/null || true
-    [ -s "$ref" ] || log "WARN: empty reference for A/$layout — parity_ok will be null"
+    local referr="$WORK/ref_run_${layout}.err"
+    if ! rsh 'bash -s' <"$refrun" >"$ref" 2>"$referr"; then
+      log "reference run for A/$layout failed; last lines of stderr:"; tail -15 "$referr" >&2
+      die "cannot record reference tokens for A/$layout (was the box idle? see above)"
+    fi
+    if [ ! -s "$ref" ]; then
+      log "reference run for A/$layout produced no TOKENS line; last lines of stderr:"; tail -15 "$referr" >&2
+      die "empty reference for A/$layout — refusing to build a bench with parity silently disabled"
+    fi
   done
 
   if [ "$PARITY_1M" = 1 ]; then
