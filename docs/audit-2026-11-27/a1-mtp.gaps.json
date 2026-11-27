@@ -1,0 +1,222 @@
+[
+  {
+    "id": "MTP-01",
+    "title": "PP2 forces MTP off at CLI parse",
+    "file": "src/main.zig",
+    "line": 258,
+    "current": "if (mtp > 0) log '[pp2] MTP disabled' and set mtp = 0 for every --pp2 command",
+    "change": "Replace the hard zero with a capability gate: mtp>0 requires dspark.loaded on the drafter owner, else fall back to 0 with a warning",
+    "priority": "P1",
+    "evidence": "src/main.zig:258-261; banner src/pp2_engine.zig:123; Commit C2",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-02",
+    "title": "PP2 server advertises default_mtp=0",
+    "file": "src/main.zig",
+    "line": 312,
+    "current": "PP2 server config uses .default_mtp = 0 while the single-GPU branch uses mtp (:327)",
+    "change": "After rejection sampling (C7) lands, route .default_mtp from the CLI value; do not enable before C7 or T>0 MTP silently degrades to greedy accept",
+    "priority": "P2",
+    "evidence": "src/main.zig:312 vs :327; greedy-only accept src/cuda/kernels_dspark.cu:820-829",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-03",
+    "title": "Drafter weights never loaded in PP2",
+    "file": "src/pp2_engine.zig",
+    "line": 75,
+    "current": "weights[device].load(..., load_mtp=false, ...) for both devices",
+    "change": "Pass load_mtp = pp2.owns_lm_head(owner) so only GPU1 loads the drafter; assert dspark.loaded==0 on GPU0",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:75; src/weights.zig:96,119,388-399; owns_lm_head src/pp2.zig:161-163; unembed alias src/weights.zig:666",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-04",
+    "title": "num_drafts_in silently ignored by PP2Engine",
+    "file": "src/pp2_engine.zig",
+    "line": 440,
+    "current": "_ = num_drafts_in; in generate_with_hint, so the server's mtp parameter is a no-op",
+    "change": "Thread the width into a PP2 spec loop (C4/C5) and assert 1<=W<=mtp_draft_count_max",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:407-417,435-440; constants.mtp_draft_count_max src/constants.zig:42",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-05",
+    "title": "dspark_commit hardcoded false in PP2 segment replay",
+    "file": "src/pp2_engine.zig",
+    "line": 660,
+    "current": "eng.record_segment(batch_size, range.begin, range.end, false, compute_lm_head and is_last_range)",
+    "change": "Enable commit_dspark for the last segment (and for prefill chunks, see MTP-06); keep false for middle/segment-0 until C5",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:660-667; commit body src/engine.zig:2681-2718; tap capture src/engine.zig:2192-2197",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-06",
+    "title": "dspark_commit is gated behind compute_lm_head, so PP2 prefill never populates drafter KV",
+    "file": "src/engine.zig",
+    "line": 2642,
+    "current": "if (!compute_lm_head) return true; precedes the commit call, and PP2 passes compute_lm_head = is_final_chunk (pp2_engine.zig:665)",
+    "change": "Split the flag: commit on every segment that reaches visit 47 regardless of LM head; PP2 prefills in <=8-token chunks so today only the final chunk would ever build drafter history",
+    "priority": "P0",
+    "evidence": "src/engine.zig:2642,2681; src/pp2_engine.zig:516-517,665; single-GPU prefill commits at src/engine.zig:1867-1893",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-07",
+    "title": "No tap transfer between devices; taps 1/2 live on GPU0, commit needs all 4",
+    "file": "src/pp2_engine.zig",
+    "line": 688,
+    "current": "transfer_state copies hidden/saved/prior_last/blocks/residual/attn_in/mlp_in but not the taps slice",
+    "change": "In the 6->42 boundary transition (next_begin == 42) also peer_copy taps[1..2] (contiguous, 2*B*2304*4 B = 36,864 B at B=2, 147,456 B at B=8) GPU0->GPU1 on the source stream",
+    "priority": "P0",
+    "evidence": "tap devices from src/pp2.zig:56-62,60 and src/constants.zig:44; taps written src/engine.zig:2192-2197; mix reads all 4 src/cuda/kernels_dspark.cu:29-32; existing copies src/pp2_engine.zig:713-735",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-08",
+    "title": "Tap capture only exists on the commit_dspark path and is per-device interleaved",
+    "file": "src/engine.zig",
+    "line": 2192,
+    "current": "if (commit_dspark) { vi==5 -> taps[0]; vi==23 -> taps[1]; vi==41 -> taps[2] } inside record_segment of whichever device owns the visit",
+    "change": "Keep the addressing but assert per device which slots must be valid (GPU1: 0,3 / GPU0: 1,2) and zero the foreign slabs so a stale slab can never be mixed",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2192-2197,2648; src/pp2.zig:60; src/constants.zig:44",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-09",
+    "title": "Drafter ctx ring reads rejected draft tokens as history at long context",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 246,
+    "current": "int first = (p > cap) ? (p - cap) : 0; -- no slack reserved for the MTP_MAX_DRAFTS slots written ahead of *d_pos",
+    "change": "Port upstream: int max_win = max(0, cap - MTP_MAX_DRAFTS); first = (p > max_win) ? (p - max_win) : 0; also 32-align the split chunk",
+    "priority": "P0",
+    "evidence": "cuda/kernels_dspark.cu:246-251; upstream origin/main:cuda/kernels_dspark.cu:294-303; ring cap logic src/engine.zig:407-412",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-10",
+    "title": "No spec/verify graph in PP2; segment graph is B=1 only",
+    "file": "src/engine.zig",
+    "line": 2747,
+    "current": "ensure_segment_graph captures one (begin,end) at batch 1 with commit_dspark=false; pp2_engine only uses it when batch_size == 1",
+    "change": "Key segment graphs by (begin,end,batch) and capture GPU0's 36-visit segment with commit_dspark=true for each verify width; keep the B=1 capture untouched",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2747-2762,2785-2819; src/pp2_engine.zig:653-667",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-11",
+    "title": "d_pos is host-driven in PP2, so each verify step needs an extra H2D on both devices",
+    "file": "src/pp2_engine.zig",
+    "line": 606,
+    "current": "prepare_inputs/prepare_batch_inputs H2D d_pos to both devices per step; PP2 has no inc_pos kernel (single-GPU uses squid_launch_inc_pos_and_copy_tok at engine.zig:2739 and *d_pos += n_acc inside spec_verify)",
+    "change": "Add a PP2Engine.advance_pos(n_acc) that H2D's the post-accept position to both devices once per verify step, and drop the per-token H2D in the spec loop",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:589-613,615-639,559-584; src/engine.zig:2739; cuda/kernels_dspark.cu:825,834",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-12",
+    "title": "Prefix cache appends fed tokens, not accepted tokens",
+    "file": "src/pp2_engine.zig",
+    "line": 553,
+    "current": "append_prefix_token(first_tok) then append_prefix_token(next_tok) per generated token; checkpoint positions assume one token per forward",
+    "change": "In the spec loop append only accepted tokens (h_accepted[0..n_acc-1]) and advance stored positions by n_acc; invalidate/rollback checkpoints whose pos falls inside a rejected suffix",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:538-546,550-584; save_prefix_checkpoint :376-382; upstream rule origin/main:LEARNINGS.md:141",
+    "confidence": "medium"
+  },
+  {
+    "id": "MTP-13",
+    "title": "Markov head is a full-vocab 340-block fold; upstream uses radix top-K 1024",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 638,
+    "current": "MARKOV_BLOCKS = 340 blocks scan all draft_vocab_size rows per draft step via markov_fold_argmax_stage1/2",
+    "change": "Port upstream dspark_topk_hist_hi/lo/collect/gather + markov_cand1024_logits/pick (origin/main:cuda/kernels_dspark.cu:970-1360) and delete stage1/stage2",
+    "priority": "P2",
+    "evidence": "cuda/kernels_dspark.cu:638,991,999; upstream origin/main:cuda/kernels_dspark.cu:1602-1635; HYPOTHESIS on speedup",
+    "confidence": "medium"
+  },
+  {
+    "id": "MTP-14",
+    "title": "No dynamic draft shortlist plumbing (set_vocab_size / gather / cap fields)",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 1,
+    "current": "No dspark_set_vocab_size_kernel, no dspark_gather_shortlist_kernel, no launch_dspark_gather_shortlist, and CDsparkWeights has no draft_vocab_cap / d_draft_vocab_size",
+    "change": "Add the three kernels + ABI entry point and extend CDsparkWeights/src/cuda.zig with draft_vocab_cap and a device draft_vocab_size pointer (upstream origin/main:cuda.zig:76-78)",
+    "priority": "P2",
+    "evidence": "src/cuda.zig:80-99; src/cuda/cuda_abi.cu (no gather_shortlist symbol); upstream origin/main:cuda/kernels_dspark.cu:565-567,512-563,1440-1471",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-15",
+    "title": "Draft shortlist is an external file, not embedded",
+    "file": "src/weights.zig",
+    "line": 861,
+    "current": "try_load_draft_vocab reads /draft_vocab_32k.bin or /draft_vocab_49k.bin from the model dir; no src/draft_shortlist.bin exists in the repo",
+    "change": "Vendor upstream's src/draft_shortlist.bin (262,144 B) with @embedFile and corpus-rank selection (origin/main:src/weights.zig:975-1024), keeping the external file as an override",
+    "priority": "P2",
+    "evidence": "src/weights.zig:861-899; no src/draft_shortlist.bin (ls src/); upstream origin/main:src/weights.zig:975; git ls-tree 262144 B",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-16",
+    "title": "Greedy-only spec_verify; no rejection sampling anywhere in PP2",
+    "file": "src/cuda/kernels_dspark.cu",
+    "line": 820,
+    "current": "spec_verify_kernel accepts iff target argmax == draft; launch_lm_head_argmax (kernels.hpp:44-54) has no draft-token/probability arguments, and the drafter emits no q(v)",
+    "change": "Port origin/main:cuda/kernels_gemv.cu:2022-2095 (accept + residual resample, inv_draft_vocab) and the q(v)/is_delta outputs of origin/main:cuda/kernels_dspark.cu:1172-1360; keep MTP off for T>0 until this lands",
+    "priority": "P2",
+    "evidence": "cuda/kernels_dspark.cu:810-836,868-873; cuda/kernels.hpp:44-54; upstream origin/main:cuda/kernels_gemv.cu:2022-2095,2636-2706",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-17",
+    "title": "Adaptive {2,4,8} CondTypeSwitch is unreachable and structurally wrong for 2 devices",
+    "file": "src/engine.zig",
+    "line": 2885,
+    "current": "ensure_adaptive_graphs captures 3 width branches inside one GPU-local switch; PP2Engine never calls it, and the width selects the shape of GPU0's 36-visit segment on the other device",
+    "change": "Do not port the switch. Use a fixed width (start B=4) and select among pre-captured (GPU0 segment, GPU1 tail) graph pairs on the host; if adaptivity is wanted, decide width one step ahead from d_draft_conf",
+    "priority": "P2",
+    "evidence": "src/engine.zig:2821-2894,1067-1076; src/cuda/cuda_abi.cu:837-898 (870-871 size=3),226-245; visit shares src/pp2.zig:84-88",
+    "confidence": "medium"
+  },
+  {
+    "id": "MTP-18",
+    "title": "Shared drafter kernels never got the PDL/float4 rewrite",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 10,
+    "current": "mix/init_block/rmsnorm_h are 256-thread scalar with an SMEM staging buffer; store_ctx/qk_rope/global splitk have no pdl_wait_fence",
+    "change": "Port the 576-thread float4 + PDL versions (origin/main:cuda/kernels_dspark.cu:12-274) and the half out_mix path so launch_dspark_commit can reuse scratch_mix as __half",
+    "priority": "P2",
+    "evidence": "cuda/kernels_dspark.cu:10-61,118-228; upstream origin/main:cuda/kernels_dspark.cu:12-82,143-274,1405-1438",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-19",
+    "title": "Local-layer DSpark attention still scans BF16 SWA inline and merges all 64 splits",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 289,
+    "current": "dspark_block_attn_kernel iterates the SWA window per warp and #pragma unroll merges KV_SPLIT_K=64 partials even for local layers; upstream has a dedicated dspark_local_attn_bulk_splitk_kernel and merges only active_splits",
+    "change": "Port dspark_local_attn_bulk_splitk_kernel (8 local splits) + dynamic active_splits merge, deleting the inline scan",
+    "priority": "P2",
+    "evidence": "cuda/kernels_dspark.cu:289-311,349-372; cuda/config.hpp:97; upstream origin/main:cuda/kernels_dspark.cu:314-338,343-438",
+    "confidence": "high"
+  },
+  {
+    "id": "MTP-20",
+    "title": "Drafter KV base logits use a static V and fold_b, blocking dynamic shortlist",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 959,
+    "current": "dspark_base_logits_nvfp4*_kernel take a compile-time-fixed V and fold fold_b in (line 498); num_drafts switch only covers 1..7",
+    "change": "Add the d_active_v device pointer + V_stride and move fold_b to the candidate stage, as upstream does, before MTP-14/MTP-15",
+    "priority": "P2",
+    "evidence": "cuda/kernels_dspark.cu:452-505,509-636,959-979; upstream origin/main:cuda/kernels_dspark.cu:572-627,629-753",
+    "confidence": "high"
+  }
+]

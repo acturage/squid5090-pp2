@@ -1,0 +1,178 @@
+[
+  {
+    "id": "a8-01",
+    "title": "Parity gate greps a log marker that ad59ef8 deleted, so it always fails before comparing tokens",
+    "file": "tools/pp2_parity.sh",
+    "line": 28,
+    "current": "if ! grep -q '\\[pp2\\] devices=0,1 split=12:12' \"$TMP/pp2.log\"; then  -- but src/pp2_engine.zig:123 now prints '[pp2] devices=0,1 layout={s} ctx={d} kv={s} mtp=off graphs={s}'; the string 'split=' no longer exists in src/",
+    "change": "Assert on the line that exists: grep -q '^\\[pp2\\] devices=0,1 layout=' and additionally compare the printed layout against the requested one. Keep the marker check, but make it layout-aware (6:12:6-reverse and 12:12 both valid) so the gate can pass on main and on a 12/12 run.",
+    "priority": "P0",
+    "evidence": "tools/pp2_parity.sh:28-31 runs the marker check before the `cmp` at :33; `git show ad59ef8^:src/pp2_engine.zig | sed -n 96p` shows the old 'split=12:12' string; ad59ef8 changed it. PP2-1M.md:52-54 still presents this script as the release gate.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-02",
+    "title": "PP2 has no KLD/logits quality metric: kld, logits, --prompt-file, --ref and tools/kld_corpus.txt were all dropped",
+    "file": "src/main.zig",
+    "line": 517,
+    "current": "usage lists only serve | generate | bench | longctx | tokenize; no `kld` or `logits` command and no --prompt-file/--out/--ref parsing anywhere in src/main.zig; tools/ has no kld_corpus.txt",
+    "change": "Port the upstream `logits` and `kld` commands (upstream origin/main src/main.zig:328-529) plus tools/kld_corpus.txt, and define the PP2 reference explicitly: exact/bf16 logits from the frozen single-GPU binary at ctx<=65536 (the only place it fits), or a later fp8 PP2 reference. Until then, quality on PP2 is needle+parity only, which cannot detect a quantization regression inside a coherent output.",
+    "priority": "P0",
+    "evidence": "upstream README.md:154-156 documents `logits`/`kld` on tools/kld_corpus.txt (7,784 tok, upstream LEARNINGS.md:31); `grep -n 'kld' src/*.zig` in pp2-opt returns no command; src/main.zig:254-257 rejects --mode exact|fp8 under --pp2 so even a ported kld could not produce an exact reference on the two-GPU path.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-03",
+    "title": "1M prefill and 1M decode are unmeasured on PP2 because longctx refuses --pp2 and no real filled-context run exists",
+    "file": "src/main.zig",
+    "line": 246,
+    "current": "--pp2 does not support longctx; use serve or generate with --ctx",
+    "change": "Either implement a PP2 position ladder (PP2Engine has no bench_step_at_pos) or make the 1M measurement a first-class generate --tokens-file run. Add a prefill-only mode (--max-tokens 1) to the docs as the class C measurement, and a 32k/128k/256k ladder so 1M can be extrapolated before spending hours on it. 1M prefill is 131,072 x 8-token forwards (constants.zig:41).",
+    "priority": "P0",
+    "evidence": "src/main.zig:246-249; PP2-1M.md:33-34 ('Filling a 1M-token prompt can take a very long time; the short-prompt capacity tests do not measure filled-context speed'); 0897da5 commit body ('Filled-context throughput at large real positions remains unmeasured').",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-04",
+    "title": "Published 1M peak VRAM (12.2/12.7 GiB) is the 12/12 number; the reverse layout needs 14,404 MiB",
+    "file": "PP2-1M.md",
+    "line": 17,
+    "current": "Peak measured VRAM at 1,048,576-token allocation: 12.2 / 12.7 GiB.",
+    "change": "State the layout next to the number. 12.2/12.7 GiB was measured on 12/12 (0897da5); ad59ef8 measured 14,404 MiB on the middle-layer card and 10,453 MiB on the shell card for the reverse layout. Headroom at 1M on reverse is therefore ~1.9 GiB of 16,311 MiB, not ~3.6 GiB. Any experiment sizing KV/workspace from this table will OOM.",
+    "priority": "P0",
+    "evidence": "ad59ef8 commit body ('heavy GPU-0a at 14,404 MiB, light GPU-9e plus desktop at 10,453 MiB of 16,311 MiB each'); 0897da5 commit body ('Peak VRAM at 1M: 12.2/12.7 GiB of 16.3 per card') was committed before the reverse layout existed; iron reports 16311 MiB total per card.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-05",
+    "title": "--tokens-file reads into a fixed 8 MiB buffer and silently truncates longer prompts",
+    "file": "src/main.zig",
+    "line": 229,
+    "current": "const file_buf = tiger.alloc_host_zeroed(u8, 8 * 1024 * 1024); ... read_file_into(path, file_buf) returns buf[0..total] when the buffer fills (read_file_into at :470-486)",
+    "change": "stat() the file first and fail with a clear error when size >= buffer, or stream/mmap the parse. A 1M-token CSV at ~6 bytes/token is 6.3 MB, i.e. only 1.3x headroom: a slightly different id distribution silently drops the question at the end of a needle prompt and the model is scored on a truncated haystack.",
+    "priority": "P1",
+    "evidence": "src/main.zig:229-235 and :470-486; bench.sh prepare enforces a 8.1 MB gate as the workaround, but any hand-written CSV is unprotected.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-06",
+    "title": "A prompt >= ctx returns zeroed stats with exit 0, so a failed 1M run looks like a successful empty one",
+    "file": "src/pp2_engine.zig",
+    "line": 444,
+    "current": "if (prompt.len >= self.context_tokens_max) return stats;",
+    "change": "Print '[pp2] prompt_len=N >= ctx=M, nothing generated' to stderr and return a non-zero path (or set a status the CLI checks) so the caller and the harness can distinguish 'no room' from 'generated nothing'. Same for max_new_tokens clamping at :446-449.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:444-449; generate then prints '[gen] prompt=0 gen=0 prefill=0.00ms' and exits 0 (src/main.zig:370-376).",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-07",
+    "title": "MTP is force-disabled under --pp2, so every 'mtp on' comparison row is a request, not a measurement",
+    "file": "src/main.zig",
+    "line": 258,
+    "current": "if (mtp > 0) { print '[pp2] MTP disabled for the correctness prototype (requested N)'; mtp = 0; }",
+    "change": "Restore DSpark in PP2 (backlog P1 item 5, OPT-PLAN.md:47-49). Until then make the refusal machine-readable (e.g. '[pp2] mtp=unsupported') and have every harness/ledger record mtp_actual separately from mtp_requested, so a row can never be filed as mtp=7 while running mtp=0.",
+    "priority": "P0",
+    "evidence": "src/main.zig:258-261; src/pp2_engine.zig:123 hardcodes 'mtp=off' in the status line; bench.sh therefore emits mtp=1 rows with status=warn and extra.mtp_actual=0.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-08",
+    "title": "No TTFT field anywhere: prefill_ms is the only first-token timing and decode_ms excludes token 1",
+    "file": "src/engine.zig",
+    "line": 22,
+    "current": "GenerateStats { prompt_tokens, cached_tokens, generated_tokens, prefill_ms, decode_ms, spec_steps, lookup_steps, total_drafts, total_accepted, last_token_id }",
+    "change": "Add ttft_ms (time from request start to first token available) and print it in the [gen] line and the HTTP timings object. prefill_ms currently spans reset+chunks+final D2H sync (pp2_engine.zig:548) and decode_ms starts after the first token (pp2_engine.zig:585), so the two are not additive with tok/s and no field answers 'how long until the user sees anything' for a cached/prefix-hit request.",
+    "priority": "P1",
+    "evidence": "src/engine.zig:22-33; grep -i ttft over src/ returns nothing; src/server.zig:785 exposes timings{prefill_ms,decode_ms,tokens_per_second,cached_tokens,spec_acc_pct,spec_dl} only.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-09",
+    "title": "bench warmup double-prefills and only the last run's prefill is printed",
+    "file": "src/main.zig",
+    "line": 383,
+    "current": "warmup generate at @min(32, max_tokens) before the loop; 'MEDIAN: ... prefill={last_prefill}ms' from the final run only",
+    "change": "Add --warmup N (0 allowed) and print prefill for every run. For a prefill-only measurement (max_tokens=1) the warmup silently doubles the work, which is exactly the class C case; until this exists the harness must use `generate` instead of `bench`.",
+    "priority": "P1",
+    "evidence": "src/main.zig:381-386 (warmup), :409 (last_prefill only), :433-436 (MEDIAN line); PP2 has no prefix cache by default (src/pp2_engine.zig:51), so the warmup is a full duplicate prefill.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-10",
+    "title": "No machine-readable results and no provenance: BASELINE.md cites a SOURCE-INFO file that does not exist",
+    "file": "BASELINE.md",
+    "line": 63,
+    "current": "Context: PP2-1M.md / SOURCE-INFO record 114.66 (baseline) / 113.36 (eager PP2) / 113.58 (graph PP2) tok/s for 512 generated tokens at 32k.",
+    "change": "Commit a results file (runs.jsonl as produced by .audit/a8-bench/bench.sh, one row per process run with git_commit/branch/cmd/peak VRAM/parity) and cite it instead of a phantom path. The 114.66/113.36/113.58 triple exists only in the ad59ef8 commit body; `find /home/iron -iname '*SOURCE*INFO*'` returns nothing and PP2-1M.md contains none of those numbers.",
+    "priority": "P1",
+    "evidence": "BASELINE.md:63-65; PP2-1M.md:17-26 (no throughput figures); /home/iron/Projects/squid5090-pp2-release/*.md (no throughput figures); `git log -1 --format=%B ad59ef8`.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-11",
+    "title": "PP2 prints no VRAM accounting of its own, so every memory claim is external and un-repeatable",
+    "file": "src/pp2_engine.zig",
+    "line": 123,
+    "current": "the only PP2 status line is '[pp2] devices=0,1 layout=... ctx=... kv=... mtp=off graphs=...'",
+    "change": "After init, log per device: weight arena GiB, runtime arena GiB, KV bytes for ctx, and cudaMemGetInfo free/total. That makes VRAM claims reproducible from the log instead of from a commit message or a hand-run nvidia-smi, and lets a run be checked against the 16,311 MiB ceiling before it OOMs.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:83-124 (loads weights and calls init_owned per device, prints only the one line); engine.zig:510-514 prints 'runtime VRAM=... GiB' per device but PP2 never prints a weight total or a headroom figure.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-12",
+    "title": "ncu is installed but admin-only (RmProfilingAdminOnly=1) and nsys is absent, so the profiling recipe cannot run under the read-only-ssh rule",
+    "file": "/proc/driver/nvidia/params",
+    "line": 17,
+    "current": "RmProfilingAdminOnly: 1  -- a user-level `ncu --query-metrics ...` on iron returns ERR_NVGPUCTRPERM; nsys is not installed anywhere on the root fs",
+    "change": "Decide the policy explicitly: either (a) a maintenance window where a human runs ncu under sudo (as the November audit did — its ncu-*.csv are root-owned), or (b) set RmProfilingAdminOnly=0 in the nvidia module config + reload and grant CAP_SYS_ADMIN to the ncu binary so an unprivileged run works. Separately install Nsight Systems user-locally under /home/iron/scratch/tools (nsys --trace=cuda does not need perf counters) for timelines.",
+    "priority": "P1",
+    "evidence": "verified on iron: `/home/iron/opt/nsight-compute-2026.4/pkg/ncu --query-metrics-mode suffix --metrics sm__pipe_tensor` -> ERR_NVGPUCTRPERM; grep RmProfilingAdminOnly /proc/driver/nvidia/params -> 17:1; `which nsys` and `find / -name 'nsys*'` empty; /home/iron/.bash_history contains 'sudo bash /home/iron/inkling-audit-20261126/profile_l2.sh'.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-13",
+    "title": "No needle/recall corpus or expected answers are checked in, so retrieval claims cannot be reproduced",
+    "file": "PLAN.md",
+    "line": 74,
+    "current": "| **v7c-16K-fp8** | ... | Real 16K Needle (prompt=15177) | ... PASS |  (prompt sizes appear in the log table only; no prompt text, no expected answer, no script)",
+    "change": "Check in a needle corpus with (prompt hash, needle string, position, expected answer) and the harness that scores it. .audit/a8-bench/bench.sh prepare generates a deterministic 1,046,000-token haystack with needle 'MAGENTA-FALCON-7412' at 60% depth — freeze that file (or its sha256) plus its token CSV as the PP2 reference needle, and add 32k/128k rungs so retrieval can be tested without a 1M prefill.",
+    "priority": "P2",
+    "evidence": "`grep -ri needle` over the repo hits only src/server.zig:63-68 (stop-string matcher); PLAN.md:74-77 and LEARNINGS.md:34 report PASS results with no artifacts; PP2-1M.md:20-26 lists no retrieval result for PP2 at all.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-14",
+    "title": "Clocks are unlocked and persistence mode is off, so identical commands can differ run to run",
+    "file": "nvidia-smi",
+    "line": 1,
+    "current": "Persistence Mode: Disabled; clocks.current.sm 240 MHz vs clocks.max.sm 3150 MHz at idle; power limit 180 W (both cards)",
+    "change": "Record clocks.sm/temperature/pstate at the start and end of every row (bench.sh writes meta.txt) and, for any A/B that is within ~1-2%, repeat with clocks locked in a maintenance window. Without this, the 113.36 vs 113.58 (0.2%) graph comparison cannot be defended either way.",
+    "priority": "P2",
+    "evidence": "nvidia-smi -q on iron (Display Active: Disabled, Persistence Mode: Disabled); nvidia-smi --query-gpu=clocks.sm,clocks.max.sm -> 240 / 3150 MHz, pstate P8; BASELINE.md:53-54 differences are ~1.2%.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-15",
+    "title": "The parity oracle is a 16 GiB-incompatible single-GPU binary, so 1M parity has no definition",
+    "file": "tools/pp2_parity.sh",
+    "line": 7,
+    "current": "BASELINE_BIN=${2:-/home/iron/Projects/squid5090/bin/squid5090-3ee093c}",
+    "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/iron/scratch/ref-ad59ef8/src, build, record TOKENS per layout.",
+    "priority": "P2",
+    "evidence": "single-GPU 1M needs 23.2 GiB on one card (README.md:26) and iron has 16,311 MiB per card; PP2-1M.md:22-25 records parity only at 32k-64k.",
+    "confidence": "high"
+  },
+  {
+    "id": "a8-16",
+    "title": "tok_s excludes the first generated token, so it disagrees with any end-to-end throughput a reader computes",
+    "file": "src/main.zig",
+    "line": 402,
+    "current": "const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0); ... tps = dec_toks * 1000.0 / st.decode_ms",
+    "change": "Print both numbers: decode tok/s (current definition, comparable to existing ledgers) and end-to-end tok/s = generated_tokens * 1000 / (ttft_ms + decode_ms). At 32k/512 tokens the difference is ~3-4%; at 1M/32 tokens the first token is a large share of the run and the two definitions diverge badly.",
+    "priority": "P2",
+    "evidence": "src/main.zig:402-403 and :365-366 (generate uses the same definition); BASELINE.md:47 (32 tokens, prefill 109.67 ms vs decode 274.72 ms — prefill is 29% of the run).",
+    "confidence": "high"
+  }
+]

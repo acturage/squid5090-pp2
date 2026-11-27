@@ -1,0 +1,112 @@
+[
+  {
+    "id": "a6-01",
+    "title": "Attention split-K pair is not PDL-launched, so attn_merge's PDL attribute is dead",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2573,
+    "current": "global_attn_bulk_splitk_kernel<<<...>>> (2573) and local_tail_attn_tc_kernel<<<...>>> (2576) are plain launches with no griddepcontrol in their bodies; attn_merge_sink_gate_kernel is launch_pdl'd at 2578 but its producer never calls launch_dependents, so PDL never overlaps.",
+    "change": "Add pdl_wait_fenced()/pdl_trigger() to both kernels and switch 2573/2576 to launch_pdl(...). This is a direct port of origin/main:cuda/kernels_inkling.cu:4141/4144, which already does it.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_inkling.cu:2573,2576,2578 (plain vs launch_pdl); attn_merge_sink_gate_kernel wait/trigger at 1012/1013; upstream origin/main:cuda/kernels_inkling.cu:4141,4144 use launch_pdl for the same two kernels. 56 launches/token affected (48 tail + 8 bulk full-attn).",
+    "confidence": "high"
+  },
+  {
+    "id": "a6-02",
+    "title": "PDL trigger fires at kernel head, before the kernel reads its input or writes its output (ISA-level race)",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 196,
+    "current": "pdl_wait(); pdl_trigger(); at the top of every PDL kernel (gemv 195/196, 389/390, 1462/1463; inkling 1012/1013, 1710/1711, 1843/1844, 1968/1969, 2093/2094, 2336/2337; moe_down_tc 1582/1616 where the trigger still precedes the epilogue store). A consumer released by that trigger may read producer output that does not exist yet; correctness currently rests on the producer grid oversubscribing 36 SMs.",
+    "change": "For the producers whose grid is 1-24 CTAs (mega_attn_post_mlp_in 1969, mega_mlp_post_res 2094, route_select_and_group 1333, attn_merge_sink_gate 1013) delete the early pdl_trigger so the default end-of-kernel signal applies; keep the PSS attribute and the pdl_wait. No compute overlap is lost because every kernel's output feeds the next kernel only.",
+    "priority": "P1",
+    "evidence": "kernels_gemv.cu:195-196 followed by the first dependent load at 399; kernels_inkling.cu:2336-2337 followed by first global load at 2349; grids dim3(B) at kernels_inkling.cu:2816,2825 and dim3(1) at 2654 -- one CTA on a 36-SM card means 35 SMs are free the instant the trigger executes. HYPOTHESIS: not reproduced on hardware; 512-token byte-parity in commit ad59ef8 is consistent with either 'safe by ISA' or 'safe by timing'.",
+    "confidence": "medium"
+  },
+  {
+    "id": "a6-03",
+    "title": "Message controller is the only non-PDL kernel inside the repeated loop, killing 4 boundaries on 24 of 48 visits",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2754,
+    "current": "mega_controller_nvfp4_kernel<<<dim3(B, n_streams), 1024>>>(...) is a plain launch and the kernel body (def 1438) contains no griddepcontrol, yet it sits between mega_mlp_post_next_depth_norm and qkvrg_fused (use_prior visits) and between mega_attn_post_mlp_in and route_logits_nvfp4.",
+    "change": "Launch it with launch_pdl and add pdl_wait() before its first read of attn_in/mlp_in plus a trigger at final store (see a6-02 for placement).",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:2754 plain launch; kernel def 1438 with no pdl site; adjacency P1/P3/P10/P12 in .audit/a6-pdl-graphs/report.md section 1b. origin/main does not PDL-ify it either, so this is unexplored rather than a port.",
+    "confidence": "medium"
+  },
+  {
+    "id": "a6-04",
+    "title": "PP2 graphs only GPU0's middle segment: 36 of 48 visits captured, and only one graph slot exists per device",
+    "file": "src/pp2_engine.zig",
+    "line": 653,
+    "current": "graph_segment requires range.device == 0 && range.begin == 6 && range.end == 42, so GPU1's device-local shells 0..6 and 42..48 (including embed_norm and the lm_head + argmax tail) always run eager; engine.zig:2717-2719 asserts a single cached (begin,end) pair, so GPU1 could not hold two segment graphs even if asked.",
+    "change": "Make segment_graph_exec an array of 3 slots keyed by (begin,end) (engine.zig:174-176, 2715-2740) and relax the predicate to any segment wholly owned by the engine with batch_size == 1.",
+    "priority": "P2",
+    "evidence": "src/pp2_engine.zig:653-663; src/engine.zig:174-176,2715-2740; src/pp2.zig:86 (3 segments in reverse, 6 in 12:12). Expected gain is bounded by report.md section 5 H1 -- do a6-08 first.",
+    "confidence": "high"
+  },
+  {
+    "id": "a6-05",
+    "title": "Per-token D2H + full stream sync is a hard pipeline drain; it is why graphs and PDL cannot show a gain",
+    "file": "src/pp2_engine.zig",
+    "line": 566,
+    "current": "Every decode token does: run_forward(1,true) -> cudaMemcpyAsync(d_next_tokens[0] -> host) -> cudaStreamSynchronize(engines[1].stream). The whole 2-GPU pipeline drains once per token, so GPU0's next segment can never overlap GPU1's tail and the host must re-submit ~541 launches from a cold start each token.",
+    "change": "Pipeline one step: enqueue forward N+1 before reading token N's D2H result (double-buffer d_next_tokens / d_tokens and h_token), or move the sync to a per-N-token cadence when the caller does not need the token immediately.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:566-572 (memcpy_d2h_async + stream_sync inside the while loop), 596-637 (prepare_inputs H2D + release_event wait), 654-679 (run_forward ends by recording release_event on GPU1's stream). Arithmetic in report.md section 5: host submit is 0.81-1.62 ms of an 8.77 ms token and is already overlapped, so the drain costs more than launch overhead does.",
+    "confidence": "medium-high"
+  },
+  {
+    "id": "a6-06",
+    "title": "No profiler on iron: nsys/ncu absent, so the graph no-op cannot be attributed without a CUPTI shim",
+    "file": "cuda/cuda_abi.cu",
+    "line": 470,
+    "current": "squid_cuda_graph_begin/end_instantiate are the only capture entry points and there is no timing instrumentation around them; iron has no nsys or ncu (verified: 'which nsys ncu' fails, /opt/cuda/bin has neither), and the journal is unreadable for this user, so even the '[pp2-graph] GPU0 captured visits 6..42' line cannot be recovered.",
+    "change": "Either (a) build a host-only LD_PRELOAD shim that accumulates cudaLaunchKernelEx/cudaGraphLaunch/cudaStreamSynchronize time per token (gcc-only, no sm_120a needed), or (b) build a CUPTI activity shim against /opt/cuda/include/cupti.h + -lcupti (libcupti.so.13 is present) to get per-kernel start/end and inter-kernel gaps. Then run 3x32 and 3x512 tokens with --no-graph and graph on.",
+    "priority": "P1",
+    "evidence": "ssh iron 'which nsys ncu' -> rc=2; /opt/cuda/bin listing has no nsys/ncu; /opt/cuda/include/cupti.h and /opt/cuda/lib64/libcupti.so.13 exist; journalctl -u inkling-squid-pp2.service -> '-- No entries --' (user not in systemd-journal/adm); src/main.zig:128-130 defines --no-graph; systemd unit ExecStart omits it.",
+    "confidence": "high"
+  },
+  {
+    "id": "a6-07",
+    "title": "Conditional-node graph support (cudaGraphCondTypeSwitch) is built but unreachable on the PP2 path",
+    "file": "cuda/cuda_abi.cu",
+    "line": 807,
+    "current": "cudaGraphCondTypeSwitch + cudaGraphConditionalHandleCreate + cudaGraphSetConditional (cuda_abi.cu:784,807,244) power the MTP adaptive {2,4,8} width graph, but PP2 discards num_drafts_in (pp2_engine.zig:440) and never enables MTP, so the only conditional-node code in the tree is untested on the deployment that actually ships.",
+    "change": "Gate the adaptive/spec/draft/verify graph code behind a comptime flag for the PP2 build, or add a PP2 unit test that exercises one conditional switch so the path cannot rot silently.",
+    "priority": "P3",
+    "evidence": "cuda/cuda_abi.cu:233-251,776-872; src/engine.zig:1035-1041; src/pp2_engine.zig:440 ('_ = num_drafts_in;'); src/cuda.zig:505-524 declarations.",
+    "confidence": "high"
+  },
+  {
+    "id": "a6-08",
+    "title": "Boundary peer transfers are negligible (152 KB/token), so 'transfers dominate' is not the reason graphs fail",
+    "file": "src/pp2.zig",
+    "line": 92,
+    "current": "The reverse layout pays 2 transitions per token: 6*9216 + 4608 + 36864 = 96,768 B on G0->G1 and 2*9216 + 36864 = 55,296 B on G1->G0, i.e. 152 KB plus 14 peer-copy launches and 2 event round-trips, none of which are inside a graph.",
+    "change": "Do not optimise this to explain the graph result. If anything, fold the 13 memcpys into one contiguous staging buffer so the two launches become two, saving ~10 peer-copy launches per token.",
+    "priority": "P3",
+    "evidence": "src/pp2.zig:94-108 (payload formulas), src/pp2_engine.zig:693-758 (peer_copy list + event record/wait). At a pessimistic 5 GB/s, 152 KB = 30 us = 0.35% of the 8.77 ms token. The g1_to_g0 formula also omits the begin-6 attn_in/attn_in_h/partial copies done at pp2_engine.zig:729-731 (+23,040 B), so real traffic is ~175 KB; the helper is only used by a unit test at pp2.zig:247.",
+    "confidence": "high"
+  },
+  {
+    "id": "a6-09",
+    "title": "Graph capture mode is Global, which forbids any other stream work during capture on the multi-stream PP2 engine",
+    "file": "cuda/cuda_abi.cu",
+    "line": 470,
+    "current": "squid_cuda_graph_begin uses cudaStreamCaptureModeGlobal for every engine, while the adaptive graph path deliberately uses cudaStreamCaptureModeThreadLocal (cuda_abi.cu:786) and PP2 runs two engine streams plus an aux_stream fork (engine.zig:2676-2683). Any future capture that happens while the other device's stream is active would be rejected.",
+    "change": "Use cudaStreamCaptureModeThreadLocal for the segment graph (segment graphs are single-threaded, single-stream by construction), or assert the aux/peer streams are idle before capture.",
+    "priority": "P3",
+    "evidence": "cuda/cuda_abi.cu:469-471 (Global) vs 786 (ThreadLocal); src/engine.zig:2676-2683 (fork_event + aux_stream); src/pp2_engine.zig:648-658 (capture on GPU0 while GPU1 stream is live).",
+    "confidence": "medium"
+  },
+  {
+    "id": "a6-10",
+    "title": "PDL launch-latency saving and CUDA-graph launch-latency saving are the same budget; measured +0.19% is the expected outcome, not a defect",
+    "file": "src/pp2_engine.zig",
+    "line": 653,
+    "current": "The commit measured 113.36 tok/s eager vs 113.58 tok/s graph (+0.19%, inside noise) on 512 tokens. 541 launches/token at ~2 us of host submit is 1.08 ms of a 8.77 ms token but is fully overlapped, and upstream's own PDL gain (243.8 -> 262.8 tok/s, LEARNINGS.md:97) is ~0.5 us per kernel -- the same per-boundary latency a graph would remove, already collected by PDL.",
+    "change": "Do not spend further effort on graph coverage until a6-06 measures host submit time and a6-05 removes the per-token drain; if both confirm, keep graphs as a correctness-preserving option (--no-graph exists at main.zig:128) and stop optimising them.",
+    "priority": "P2",
+    "evidence": "commit ad59ef8 message; LEARNINGS.md:97; report.md sections 2 and 5 (H1/H2/H3 arithmetic). HYPOTHESIS for the causal claim; the 0.19% figure and the 541 launches/token count are verified. In-repo BASELINE.md (written after ad59ef8 by another session) independently confirms the graph capture path is wired only for the 6/12/6 middle loop and that 12/12 therefore runs graphs=off.",
+    "confidence": "medium"
+  }
+]

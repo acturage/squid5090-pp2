@@ -1,0 +1,189 @@
+[
+  {
+    "id": "a4-01",
+    "title": "KV_SPLIT_K=64 is inherited from the 170-SM RTX 5090 and is unquantised for 36 SMs",
+    "file": "cuda/config.hpp",
+    "line": 97,
+    "current": "KV_SPLIT_K = 64 with the comment '8 KV heads x 64 bulk splits = 512 CTAs (3.0 blocks/SM!)'; 512/170 = 3.0 blocks/SM on a 5090, but 512/36 = 14.2 CTAs/SM on the 5060 Ti",
+    "change": "Measure cudaOccupancyMaxActiveBlocksPerMultiprocessor for global_attn_bulk_splitk_kernel<2,1> (64 thr) and pick S_bulk so 8*S_bulk is a multiple of 36*blocks_per_SM: 58 if 13 blocks/SM (~99% single wave), 67 if 5 blocks/SM (~99% of 3 waves) instead of 64 (55% at 13 blk/SM). Keep chunk=ceil((pos-1023)/S) >= TILE_T=32.",
+    "priority": "P1",
+    "evidence": "cuda/config.hpp:97 (comment proves 170-SM origin); cuda/kernels_inkling.cu:2573 (grid dim3(8,KV_SPLIT_K)); cuda/kernels_common.cuh:513-521 (17.4 KB SMEM -> 5-13 CTAs/SM); cuda/kernels_common.cuh:533 (TILE_T=32)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-02",
+    "title": "Partial buffer hard-caps total split count at 82, blocking any split-K retune",
+    "file": "src/constants.zig",
+    "line": 50,
+    "current": "split_buffer_floats = 2_050_000 floats (7.82 MiB); SPLIT_BUF_FLOATS = 24*8*(KV_SPLIT_K+17)*130, so 81 splits = 2,021,760 floats and the ceiling is 82 total (KV_SPLIT_K<=65)",
+    "change": "Raise split_buffer_floats to >= 24*8*(KV_SPLIT_K+KV_LOCAL_SPLITS)*130 + slack whenever KV_SPLIT_K changes (e.g. 67+17=84 -> 2,186,880 floats, 8.34 MiB) and add a static_assert in cuda/kernels_common.cuh tying SPLIT_BUF_FLOATS to the Zig constant. Budget it against GPU0's ~2 GiB of 1M headroom, not against 16 GB.",
+    "priority": "P1",
+    "evidence": "src/constants.zig:50; cuda/kernels_common.cuh:309-313; src/engine.zig:389 (split_buf per-device alloc)",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-03",
+    "title": "Prefill attention has no KV split: grid is 8 x ceil(B/Q_TOK) CTAs",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 1390,
+    "current": "global grid dim3(8, ceil(B/32)) x 192 thr, local dim3(8, ceil(B/16)) x 96 thr; B<=32 gives 8 CTAs = 0.22 CTA/SM on 36 SMs, B=512 gives 128 CTAs = 3.6/SM; each CTA streams the entire prefix in 32-token tiles; NOTE: PP2 currently never calls this kernel at all (prefill runs through the decode path at B=8), so this is latent in the PP2 binary and live in the single-GPU engine",
+    "change": "Add a split over the KV-token axis with a FlashDecoding-style merge (reuse the D1/D3 pattern from decode): grid dim3(8, splits, ceil(B/Q_TOK)) with splits chosen so 8*splits*waves covers 36*blocks_per_SM; 4-5 splits per head at long context takes the grid from 8-128 to 260-320 CTAs.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_prefill.cu:1390-1413; cuda/kernels_prefill.cu:1075-1090 (per-CTA full-range tile loop); PP2-1M.md:33-35 (acknowledged 1M fill slowness)",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-04",
+    "title": "prefill_local_attn_sub = 256 vs upstream 2048 -> 8x more local sub-batch launches",
+    "file": "src/engine.zig",
+    "line": 122,
+    "current": "const prefill_local_attn_sub: u32 = 256; each local prefill sub-batch costs 2 static_sconv + 1 attn_prep_store + 1 flash-attn launch, so a 1M-token prompt runs ~4096 sub-batches per local visit x 40 visits (only relevant once PP2 prefill uses the batched path; see a4-16)",
+    "change": "Raise to 2048 (upstream Lever 18 value) once the local prefill kernel's SMEM/ring assumptions are re-checked: local KV cap becomes 1024+2048=3072 slots (5.24 -> 12.6 MB per visit x 40) and the 4-tap conv ring stays 16 slots.",
+    "priority": "P2",
+    "evidence": "src/engine.zig:122, 362, 1582-1609; cuda/kernels_prefill.cu:1339-1352 (3 launches/sub-batch); origin/main:LEARNINGS.md:290 (512->2048)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-05",
+    "title": "No 1-launch cluster/fused decode attention; 3-4 launches per visit, PDL chain broken",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2563,
+    "current": "dispatch_tc_attn_b launches S1/S2 prep -> D1 (plain launch, global only) -> D2 (plain) -> D3 (launch_pdl), 3 launches per local visit and 4 per global visit = 152 attention launches/token",
+    "change": "Port upstream attn_cluster_decode_kernel<M,FULL,KV_FMT,CS> (eb89a54) to fuse prep+store+attention+sink+gate into 1 launch/visit. On 36 SMs the win is launch fusion and PDL overlap rather than DSMEM reduction (512-CTA bulk grid = 32 clusters of 16), so a single-kernel fusion without cluster launch is the lower-risk variant to try first.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:2563-2580; origin/main:cuda/kernels_inkling.cu (attn_cluster_decode_kernel); origin/main:LEARNINGS.md:287-288 (2.25x decode-attention time)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-06",
+    "title": "Local KV is hard-wired BF16: 40 of 48 visits can never use FP8/Q4",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 1837,
+    "current": "mega_local_sconv_prep_store_kernel takes __nv_bfloat16* k_cache/v_cache, is not templated on KV_FMT, and stores __float2bfloat16(val*factor) unconditionally; engine passes .bf16 for every local visit",
+    "change": "Template the kernel on KV_FMT and route through store_kv_head_128<KV_FMT> (readers already support it: load_kv_8elems_h2x4<KV_FMT> is used by local_tail_attn_tc_kernel for both window>0 and window==0). With Q4 the 40 local visits drop from 168 MB/token to 88 MB at full window (0.37 -> 0.20 ms at 448 GB/s). Requires a KLD gate: upstream measured exact/q4 KLD 0.0078 over 7,784 tokens for 8 visits; this would apply it to 40.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:1837-1838, 1887, 1905; src/engine.zig:363, 2400; cuda/kernels_inkling.cu:776, 935 (reader already format-agnostic); origin/main:LEARNINGS.md KLD table",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-07",
+    "title": "attn_merge_sink_gate_kernel is 24 CTAs (0.67 CTA/SM) and runs 48x per token",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 1004,
+    "current": "grid dim3(NUM_HEADS=24, B) x 128 thr, one launch per visit (48/token), reads 17 (local) or 81 (global) partials and writes attn_gated[_h] which o_proj consumes immediately",
+    "change": "Fold the merge+sink+gate into the o_proj GEMV prologue (same [B,3072] layout, engine.zig:2412-2414) or collapse all 48 merges into one launch with blockIdx.z over visits. Removes 48 launches/token and one full [B,3072] write+read.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:1004-1058, 2577-2579; src/engine.zig:2412-2414",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-08",
+    "title": "PDL is inert across the attention chain: bulk/tail kernels are not PDL-launched",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2573,
+    "current": "prep kernels call pdl_wait()+pdl_trigger() (1710-1711, 1843-1844) and the merge is launched with launch_pdl, but global_attn_bulk_splitk_kernel and local_tail_attn_tc_kernel are plain <<<>>> launches and never call pdl_wait(), so stream order serialises prep -> attention -> merge",
+    "change": "Launch D1/D2 with launch_pdl and call pdl_wait() after the independent prologue (Q/R load, rel_proj staging) so KV loading overlaps the sconv/clip work; keep the trigger point after the KV stores in the prep kernels to preserve the data dependency.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:1710-1711, 1843-1844, 2573-2579, 1012-1013; cuda/kernels_common.cuh:38-53 (launch_pdl)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-09",
+    "title": "PP2 lacks --kv-host; the reverse layout puts 6.38 GiB of global KV on the constrained card",
+    "file": "src/main.zig",
+    "line": 206,
+    "current": "only embed_on_host is auto-enabled for ctx>524_288 and for --pp2; Engine.alloc_kv_pair has no to_host path, so all 8 global KV caches live in VRAM (6 on GPU0 = 6.38 GiB, 2 on GPU1 = 2.13 GiB at 1M Q4)",
+    "change": "Port PinnedKVArena + --kv-host from branch kv-host (819b498) and enable it for the reverse layout's GPU0 only (or for all global visits) once host read bandwidth is measured; frees 6.4 GiB on the card that is also the hot one and carries 30 of 40 local visits.",
+    "priority": "P2",
+    "evidence": "git -C ~/Projects/forks/squid5090 show 819b498 (PinnedKVArena, alloc_kv_pair to_host); src/main.zig:206-208, 266; src/engine.zig:1968-2003; src/engine.zig:355-365 (per-owner alloc)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-10",
+    "title": "Runtime modulo in the innermost KV slot calculation",
+    "file": "cuda/kernels_common.cuh",
+    "line": 540,
+    "current": "slot = (t0 + t_loc) % kv_cap with runtime kv_cap, executed 512x per 32-token tile in D1 and per 64-token tile in D2/P2 (kernels_inkling.cu:774, 933; kernels_prefill.cu:1085); kv_cap is 1280 for local (non power of two)",
+    "change": "Hoist the wrap out of the inner loop: slot = t0 + t_loc; if (slot >= kv_cap) slot -= kv_cap; (valid because the tile advance is <=64 < kv_cap), matching upstream's 'zero-modulo KV slot indexing'.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_common.cuh:540; cuda/kernels_inkling.cu:774, 933; cuda/kernels_prefill.cu:1085; origin/main:LEARNINGS.md:290",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-11",
+    "title": "No L2 evict_first policy hints on KV/scale loads (CUDA 13.1 note is stale for iron's 13.4)",
+    "file": "cuda/kernels_common.cuh",
+    "line": 16,
+    "current": "comment 'L2::cache_hint is intentionally omitted on CUDA 13.1 due to ptxas 13.1 bug'; only L1::no_allocate.L2::256B is used; upstream now applies createpolicy.fractional.L2::evict_first on exactly these loads",
+    "change": "Adopt origin/main's l2_policy_evict_first() + ld_*_cache_hint variants for the KV and scale loaders, then A/B at 8k/32k/1M. KV is read once per visit per token, so evict_first protects weights/activations in the 32 MB L2; expect noise at 1M and small gains at short context.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_common.cuh:16, 55-70; origin/main:cuda/kernels_common.cuh:25-28, 83-125; driver 615.78.08 / CUDA 13.4 on iron (live nvidia-smi)",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-12",
+    "title": "Stale SPLIT_MD_ELEMS comment says KV_TOTAL_SPLITS=65 while the real value is 81",
+    "file": "cuda/kernels_common.cuh",
+    "line": 308,
+    "current": "comment '(NUM_HEADS=24, MAX_VERIFY_B=8, KV_TOTAL_SPLITS=65)' and per-line values 12480/24960/1622400 which correspond to 65 splits, not 81 (actual 15552 / 2021760)",
+    "change": "Update the comment to 81 and replace the literal numbers with static_asserts against config.hpp constants so the buffer size cannot be silently shrunk.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_common.cuh:308-313; cuda/config.hpp:99",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-13",
+    "title": "Dead inline attention fallback duplicates the merge math with a different split stride",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 1061,
+    "current": "relative_attention_gated_inline_kernel is only reachable when split_buf==nullptr, which no call site does (engine.zig:2401, 1185, 2775, 2810 all pass split_buf); it indexes partials as (h*MAX_VERIFY_B + b)*KV_SPLIT_K while D1/D2/D3 use (h*8 + b)*KV_TOTAL_SPLITS",
+    "change": "Delete it (and the split_buf==nullptr branch in dispatch_relative_attention_fmt) or convert its indexing to the shared KV_TOTAL_SPLITS stride; keeping a dead code path with divergent indexing is a correctness trap.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_inkling.cu:1061-1193 (esp. 1157), 2589-2605; src/engine.zig:2401, 1185, 2775, 2810",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-14",
+    "title": "PP2 segments run strictly in series, so the two cards' KV bandwidth never adds in parallel",
+    "file": "src/pp2_engine.zig",
+    "line": 641,
+    "current": "run_forward walks GPU1 (visits 0-5) -> GPU0 (6-41) -> GPU1 (42-47) and peer-copies state between them; no micro-batching, so latency = sum of per-device times. At 1M that is GPU0 7.9 ms + GPU1 2.6 ms = 10.6 ms/token (~95 tok/s ceiling) even though GPU1 is idle 75% of the time",
+    "change": "Before tuning any attention split: overlap the two devices (2-token pipeline: enqueue token n+1's GPU1 prelude while GPU0 finishes token n) or accept that split-K work can only move the third digit. This is the dominant term at ctx >= 32k.",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:641-686, 688-750; src/pp2.zig:54-62; cuda/config.hpp:81-85 (544 B/token Q4); live nvidia-smi clocks.max.memory=14001 MHz -> 448 GB/s",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-15",
+    "title": "PP2-1M.md documents the 12/12 VRAM budget, not the reverse layout main now defaults to",
+    "file": "PP2-1M.md",
+    "line": 13,
+    "current": "'GPU0 owns physical layers 0-11; GPU1 owns 12-23' and 'Peak measured VRAM at 1,048,576-token allocation: 12.2 / 12.7 GiB' (4 global visits per card)",
+    "change": "Re-state the memory budget for middle12_reverse (6 global visits = 6.38 GiB on GPU0 vs 2 = 2.13 GiB on GPU1 -> ~13.2 / 9.1 GiB) and re-measure the 1M peak on the live service; the reverse layout is the one the graph path and --pp2 default to.",
+    "priority": "P2",
+    "evidence": "PP2-1M.md:11-17; src/pp2.zig:54-62; src/main.zig:263-266; src/engine.zig:355-365",
+    "confidence": "medium"
+  },
+  {
+    "id": "a4-16",
+    "title": "PP2 prefill is fed in 8-token chunks through the decode kernels; the batched prefill path (and its attention) is dead code under --pp2",
+    "file": "src/pp2_engine.zig",
+    "line": 517,
+    "current": "batch = min(remaining, constants.mtp_block_size_max) = 8 for every non-final chunk, then run_forward(batch) -> record_segment(...) i.e. the eager decode chain; prefill_chunk_batched / launch_prefill_flash_attn_tc (engine.zig:1336, 1566, 1609) are unreachable from PP2",
+    "change": "Route PP2 prefill through the batched path at 256-512-token chunks (Engine.prefill_chunk_batched already implements it and the per-visit ownership split works for any B), keeping the 8-token chunk only for the final tail. This is O(64-512x) fewer chunk iterations and 48-visit kernel chains, and turns the O(n^2) KV re-read from ~8-token granularity into 256-512-token granularity.",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:517-530, 641-666; src/engine.zig:1253, 1293, 1336, 1540-1609; PP2-1M.md:33-35 ('PP2 uses the exact per-8 prefill path'); derived 1M fill cost ~272 TB of global KV traffic at 448 GB/s",
+    "confidence": "high"
+  },
+  {
+    "id": "a4-17",
+    "title": "Only GPU0's 36-visit middle segment is CUDA-graph captured; GPU1's two shells relaunch ~120 kernels/token eagerly",
+    "file": "src/pp2_engine.zig",
+    "line": 653,
+    "current": "graph_segment requires batch_size==1 AND layout==middle12_reverse AND device==0 AND begin==6 AND end==42; visits 0-5 and 42-47 (12 visits, 10 of them local attention) go through record_segment eagerly every token",
+    "change": "Capture the two GPU1 shells as graphs too (they are device-local with fixed B=1 shapes, exactly like the middle), or merge them into one graph per stream; removes ~120 eager launches/token on the device that is idle 75% of the time and therefore has the slack to absorb them cheaply.",
+    "priority": "P2",
+    "evidence": "src/pp2_engine.zig:641-686 (graph gate at 653-658); src/engine.zig:2089-2098 (record_segment is eager)",
+    "confidence": "high"
+  }
+]

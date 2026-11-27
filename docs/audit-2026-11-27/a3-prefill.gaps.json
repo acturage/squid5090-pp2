@@ -1,0 +1,233 @@
+[
+  {
+    "id": "A3-01",
+    "title": "PP2 prefill runs the per-8 exact path; the in-tree batched prefill is unreachable",
+    "file": "src/pp2_engine.zig",
+    "line": 517,
+    "current": "generate_with_hint sets batch = constants.mtp_block_size_max (=8, src/constants.zig:41) and calls run_forward -> record_segment (src/pp2_engine.zig:525, :660). Engine.prefill_chunk_batched (src/engine.zig:1336) is only called from prefill_range/prefill_final_range (src/engine.zig:1263, :1333), which are only called from the single-GPU Engine.generate_with_hint (src/engine.zig:1030, :1036).",
+    "change": "Route every chunk of >=32 tokens through a batched path (per-segment, see A3-08/A3-10) and keep the per-8 path only for the tail; make the batched path the default with SQUID_NO_TC_PREFILL=1 as the kill switch (as the wedit does at src/pp2_engine.zig:525).",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:517; src/pp2_engine.zig:525; src/pp2_engine.zig:660; src/engine.zig:1336; src/engine.zig:1030; grep shows no pp2 caller of prefill_chunk_batched on main",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-02",
+    "title": "~460 host-side kernel launches per 8-token chunk (57 per token)",
+    "file": "src/engine.zig",
+    "line": 2139,
+    "current": "record_segment runs 10 launches per controller visit and 9 per plain visit over 48 visits (src/engine.zig:2250,2282,2328,2369,2381/2406,2425,2444,2451,2490,2514,2515,2523) => 24*10 + 24*9 = 456, plus embed/lm_head/inc_pos. Each launch streams a full weight matrix for an 8-row GEMM.",
+    "change": "Amortise the same visit sequence over B=2048 so each launch carries 256x the rows; target ~2.3k launches per 2048-token chunk instead of ~118k.",
+    "priority": "P0",
+    "evidence": "static count of cuda.squid_launch_* sites inside src/engine.zig:2139-2630; [M] iron:/tmp/dbg-rev3.log prefill=106.68ms for prompt=24 (3 chunks => ~36ms/chunk)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-03",
+    "title": "Global-layer dynamic short-conv is an 8-CTA kernel serial over B",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 828,
+    "current": "p_dynamic_sconv_kv_inplace_kernel is launched as <<<dim3(KV_DIM/256,2),256>>> (cuda/kernels_prefill.cu:1373) = 8 CTAs, each looping for (b=0..B) with per-token dynamic tap loads. Used once per global visit (8 of 48) at full chunk width.",
+    "change": "Port upstream's fused 2D p_global_attn_prep_store_kernel (origin/main:cuda/kernels_prefill.cu:1471) launched as <<<dim3(64,B),128>>> (origin/main:cuda/kernels_prefill.cu:2330-2366) and delete the PP2-only kernel.",
+    "priority": "P0",
+    "evidence": "cuda/kernels_prefill.cu:828-876; cuda/kernels_prefill.cu:1373; origin/main:cuda/kernels_prefill.cu:1471; origin/main:cuda/kernels_prefill.cu:2364",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-04",
+    "title": "Local-layer static K/V short-conv is a 4-CTA kernel serial over B, run twice per 256-token slice",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 505,
+    "current": "static_sconv_kernel is <<<(width+255)/256,256>>> (cuda/kernels_inkling.cu:2544) = 4 CTAs for KV_DIM=1024, looping for (b=0..B); launch_prefill_local_sconv_prep_store calls it twice plus attn_prep_store_kernel (cuda/kernels_prefill.cu:1339-1351), i.e. 3 launches x 8 slices at B=2048.",
+    "change": "Port upstream's p_local_sconv_prep_store_kernel (origin/main:cuda/kernels_prefill.cu:1385) <<<dim3(64,B),128>>> which fuses both static convs + prep-store into one launch, plus p_kv_ring_commit_kernel.",
+    "priority": "P0",
+    "evidence": "cuda/kernels_inkling.cu:505-533; cuda/kernels_inkling.cu:2544; cuda/kernels_prefill.cu:1339-1351; src/engine.zig:1626-1650; origin/main:cuda/kernels_prefill.cu:2316-2328",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-05",
+    "title": "p_kv_ring_commit_kernel is absent from PP2 (confirmed) - blocks 2D-tiling the prep-store",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 1339,
+    "current": "grep -rn 'kv_ring_commit' cuda/ src/ returns no hits; only p_sconv_ring_commit_kernel exists (cuda/kernels_prefill.cu:168). Because the static/dynamic sconv write the conv ring for the last 16 tokens inline, a 2D over-B tiling would race ((pos0+B-1)&15 aliases (pos0-1)&15 across CTAs).",
+    "change": "Add p_kv_ring_commit_kernel (origin/main:cuda/kernels_prefill.cu:1364-1384, <<<dim3(KV_DIM/256,2),256>>>) and make the tiled prep-store ring-read-only.",
+    "priority": "P0",
+    "evidence": "grep -rn kv_ring_commit cuda/ src/ -> no hits; cuda/kernels_prefill.cu:168 (sconv variant only); origin/main:cuda/kernels_prefill.cu:1364; OPT-PLAN.md:26 lists it as the only missing prefill symbol",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-06",
+    "title": "p_sconv_post_res_kernel is the scalar variant: 4x threads, 4x memory instructions",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 104,
+    "current": "one thread per hidden channel, 256 threads/CTA, 4 scalar bf16 weight loads (cuda/kernels_prefill.cu:104-166, launcher :1311-1332 <<<dim3(9,ty),256>>>). Upstream is float4 per thread, __launch_bounds__(64), 576 CTAs at B=2048 (origin/main:cuda/kernels_prefill.cu:270-357, launcher :2288-2310).",
+    "change": "Replace the kernel body with upstream's HIDDEN4=576 / uint4-tap version; keep the launcher signature (identical) and switch the launch to 64 threads.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_prefill.cu:104-166; cuda/kernels_prefill.cu:1311-1332; origin/main:cuda/kernels_prefill.cu:268-357; origin/main:cuda/kernels_prefill.cu:2299; LEARNINGS.md:149 (sconv was 26% of prefill, 70.3 -> 27.4 ms)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-07",
+    "title": "Every dense prefill GEMM dequantizes the full weight matrix to F16 first; no native FP8 cublasLt path",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 1273,
+    "current": "launch_prefill_gemm_h dequantizes NVFP4/FP8/BF16 weights into w_f16_scratch and calls cublasGemmEx for every invocation (cuda/kernels_prefill.cu:1280-1308), 6+ times per visit. PP2 has no cublasLt at all (grep cublasLt cuda/ src/ build.zig -> nothing).",
+    "change": "Port upstream's FP8 branch (origin/main:cuda/kernels_prefill.cu:2226-2258) + p_quant_f16_to_e4m3_rowwise_kernel (74), p_scale_y_fp8_kernel (160), cache_fp8_algo_entry (2112) and link cublasLt in build.zig; gate behind a lossy flag (KLD gate required).",
+    "priority": "P1",
+    "evidence": "cuda/kernels_prefill.cu:1273-1309; origin/main:cuda/kernels_prefill.cu:2221-2287; LEARNINGS.md:290 (dense_tc 42.7 -> 15.9 ms at B=2048)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-08",
+    "title": "wedit transfers 302 MB per device boundary by deferring the boundary MLP post",
+    "file": "src/pp2_engine.zig",
+    "line": 795,
+    "current": "transfer_prefill_state copies p_hidden, p_blocks, p_residual, p_moe_slot_out, p_saved, p_prior_last, the conv ring and one sconv weight vector (src/pp2_engine.zig:769-811). At B=2048 p_moe_slot_out alone is 151 MB; the total is 604 MB per chunk across 2 boundaries.",
+    "change": "Close the pending MLP post on the source device at segment_end (reuse squid_launch_prefill_sconv_post_res + the entry depth-norm, mirroring mega_mlp_post_next_depth_norm at src/engine.zig:2250) and drop p_moe_slot_out / p_saved / p_prior_last from the copy set: 302 MB -> 113 MB per boundary, and p_boundary_ring/p_boundary_mlp_sconv_w disappear.",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:769-811; constants.hidden_dim=2304, top_k_experts=8, sconv_ring_slots=16 (src/constants.zig:6,26,29); [M] PCIe Gen3 x16 (nvidia-smi pcie.link.gen.max=3,width.max=16)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-09",
+    "title": "wedit copies p_saved and p_prior_last on every boundary although nothing consumes them in 6/12/6-reverse",
+    "file": "src/pp2_engine.zig",
+    "line": 796,
+    "current": "peer_copy of p_saved (:796) and p_prior_last (:797) unconditionally, 18.9 MB each at B=2048 (37.8 MB/chunk). Cross-pass controller state is only needed when the destination starts a loop pass with has_prior=true; on middle12_reverse the boundary entries are visits 6 (has_prior=false) and 42 (l=18, not the loop start).",
+    "change": "Copy saved/prior_last only when pp2.segment_initial_has_prior(dst_begin) and the destination visit is the loop-start layer; otherwise skip.",
+    "priority": "P2",
+    "evidence": "src/pp2_engine.zig:796-797; src/pp2.zig:257-262 (segment_initial_has_prior); src/pp2.zig:84-88 (boundaries at 6 and 42)",
+    "confidence": "medium"
+  },
+  {
+    "id": "A3-10",
+    "title": "Batched chunks have no LM head, so every request pays one 8-token exact chunk",
+    "file": "src/pp2_engine.zig",
+    "line": 526,
+    "current": "the wedit keeps at least one token for the per-8 path (chunk = min(2048,(remaining-1)&~7), :526-527) because prefill_chunk_batched_segment ends at the final depth-norm (src/engine.zig:1839) and lm_head_argmax only exists in record_segment (src/engine.zig:2699). Prompts <=32 tokens get zero benefit; every other prompt pays ~30 ms of tail.",
+    "change": "Compute the last chunk's LM head in the batched path on GPU1 (fuse the argmax over the final row, as upstream does with compute_last_lm per LEARNINGS.md:273) so the tail chunk can be folded into the batched chunk.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:525-548; src/engine.zig:1839-1890; src/engine.zig:2699; [M] iron:/tmp/dbg-pp2.log shows the only 6 dbg-entry lines at pos=56 (batch=6)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-11",
+    "title": "wedit hard-codes commit_dspark=false, so MTP taps are never written for batched chunks",
+    "file": "src/pp2_engine.zig",
+    "line": 746,
+    "current": "prefill_chunk_batched_segment(..., false, ...) at src/pp2_engine.zig:742-749; with commit_dspark=false the tap copies at src/engine.zig:1459-1461 and the dspark commit at :1840 are both skipped.",
+    "change": "Pass commit_dspark=true for the chunk that ends on a tap visit (5/23/41) once PP2 MTP is restored (OPT-PLAN P1-5), and route the taps through the same per-device copy as the rest of the state.",
+    "priority": "P2",
+    "evidence": "src/pp2_engine.zig:746; src/engine.zig:1423; src/engine.zig:1839-1890; src/constants.zig:44 (mtp_target_visits)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-12",
+    "title": "Chunks are fully serialised across both GPUs and the reverse layout is 3:1 imbalanced",
+    "file": "src/pp2_engine.zig",
+    "line": 733,
+    "current": "both streams wait on release_event before each chunk (src/pp2_engine.zig:733, recorded after GPU1's last segment at :762-764; same pattern on main at :625/:684). GPU0 executes 36 of 48 visits (src/pp2.zig:84-88), so one GPU is always idle: aggregate utilisation <= 48/(2*36) = 67%, and pipelining two chunks caps at 48/36 = 1.33x. split_12_12 (24/24) would cap at 2x.",
+    "change": "Double-buffer the activation set and let GPU0 start chunk N+1 once GPU1 has consumed chunk N's GPU1->GPU0 boundary; evaluate split_12_12 for prefill if the thermal budget allows.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:733; src/pp2_engine.zig:762-764; src/pp2_engine.zig:625; src/pp2.zig:64-88",
+    "confidence": "medium"
+  },
+  {
+    "id": "A3-13",
+    "title": "No parity gate for the prefill path, and pp2_parity.sh asserts the wrong layout",
+    "file": "tools/pp2_parity.sh",
+    "line": 28,
+    "current": "pp2_parity.sh compares one greedy prompt against a single-GPU binary including decode, with no prefill-path toggle, and greps for 'split=12:12' even though production is 6:12:6-reverse.",
+    "change": "Add the two-run gate (SQUID_NO_TC_PREFILL=1 vs unset) over the prompt lengths in report.md 5.2(a), assert 'layout=6:12:6-reverse', and keep bit-exact expectations only for --mode exact (the batched path deliberately recomputes the entry depth-norm with fused_depth_norm, cf. src/pp2.zig:128-140).",
+    "priority": "P0",
+    "evidence": "tools/pp2_parity.sh:9-30 (grep at :28); src/pp2.zig:128-140; src/engine.zig:1502-1520",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-14",
+    "title": "KLD harness and corpus are absent from PP2",
+    "file": "src/main.zig",
+    "line": 257,
+    "current": "PP2's command dispatch (src/main.zig:159-257) has no kld or logits branch (grep -n kld src/main.zig src/server.zig -> no hits) and no tools/kld_corpus.txt. Upstream has both (origin/main:src/main.zig:378-530, origin/main:tools/kld_corpus.txt, 527 lines / 7,784 scored positions).",
+    "change": "Port the logits + kld subcommands and copy tools/kld_corpus.txt; gate FP8 cublasLt and the 2048-wide attention on mean_KLD <= 0.027 and top1 >= 94.7% (nvfp4/q4 reference numbers, LEARNINGS.md:296).",
+    "priority": "P1",
+    "evidence": "grep -n kld src/main.zig src/server.zig (no hits); origin/main:src/main.zig:378-530; origin/main:tools/kld_corpus.txt",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-15",
+    "title": "Peer-access enable result is discarded, so a host-staged fallback is invisible",
+    "file": "src/pp2_engine.zig",
+    "line": 102,
+    "current": "_ = cuda.squid_cuda_device_enable_peer_access(0,1) and (1,0) (src/pp2_engine.zig:102-103); if it fails every cudaMemcpyPeerAsync silently stages through host memory, roughly halving effective bandwidth for the 604 MB/chunk of A3-08.",
+    "change": "Record and log the return code, log the device's canAccessPeer/pcie link at init, and assert once at startup if P2P is unavailable so the transfer budget in A3-08 is measured against the real path. tools/p2p_event_smoke.cu already exists.",
+    "priority": "P1",
+    "evidence": "src/pp2_engine.zig:102-103; [M] nvidia-smi topo -m shows NODE (no PIX/PHB), pcie.link.gen.max=3 width=16 on iron",
+    "confidence": "medium"
+  },
+  {
+    "id": "A3-16",
+    "title": "prefill_local_attn_sub is 256 vs upstream's 2048, so local attention launches 8x per visit",
+    "file": "src/engine.zig",
+    "line": 122,
+    "current": "prefill_local_attn_sub = 256, so a B=2048 chunk runs 8 sub-slices of local sconv-prep + flash-attn (src/engine.zig:1626-1668) = 16+ launches per local visit, with 128-CTA attention waves.",
+    "change": "Raise to 2048 together with upstream's rewritten p_flash_attn_prefill_tc_kernel (2-stage cp.async, reversed causal, unified 32-key softmax; LEARNINGS.md:292) and the ring-commit kernel from A3-05 - the two changes are coupled because 2048-wide slices alias the conv ring. Note the local kv_cap grows automatically (src/engine.zig:394: swa_window_tokens + prefill_local_attn_sub), ~8.4 MB more per local visit per device.",
+    "priority": "P2",
+    "evidence": "src/engine.zig:122; src/engine.zig:1625-1668; LEARNINGS.md:292 (attn_sub 32.2 -> 14.0 ms; prefill_local_attn_sub 512 -> 2048)",
+    "confidence": "medium"
+  },
+  {
+    "id": "A3-17",
+    "title": "MoE grouped-GEMM grid is a 170-SM pigeonhole bound (256 tiles) reused unchanged on 36 SMs",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 821,
+    "current": "dispatch_wgemm_tm launches grid = 256 * NTILES_N CTAs regardless of SM count (cuda/kernels_prefill.cu:821-823); the TM=32/TM=128 split is chosen from B alone (:1459-1476), not from SMs or L2.",
+    "change": "Select the tile-M and grid cap from the device profile (sm_count, l2_bytes already plumbed in cuda.CGpuProps, src/cuda.zig:12-17) - e.g. TM=128 only when tokens/expert >= 64, and roll the CTAs at 36*k.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:810-824; cuda/kernels_prefill.cu:1454-1479; src/cuda.zig:12-17; LEARNINGS.md:148 (TR=32 for B<=512, TR=128 otherwise)",
+    "confidence": "low"
+  },
+  {
+    "id": "A3-18",
+    "title": "get_cublas does a cudaStreamQuery plus two fprintf-able status checks on every GEMM",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 40,
+    "current": "the wedit's get_cublas calls cudaGetDevice, cudaStreamQuery (cuda/kernels_prefill.cu:40) and cublasSetStream, printing on any non-NotReady error, for every one of the ~300 GEMMs per 2048-token chunk (cuda/kernels_prefill.cu:24-56).",
+    "change": "Keep the per-device handle array (that fix is correct) but drop the per-call query and the pointer-attribute dump, or gate them behind SQUID_DEBUG_CUBLAS.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:22-56 (wip); cuda/kernels_prefill.cu:1319-1336 (wip)",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-19",
+    "title": "The batched path skips debug_print_entry_state, so per-visit states cannot be diffed against the per-8 path",
+    "file": "src/engine.zig",
+    "line": 2271,
+    "current": "only record_segment calls debug_print_entry_state (src/engine.zig:2271); prefill_chunk_batched_segment has no equivalent, so the [dbg-entry] hash trail cannot be used to localise a batched-vs-per-8 divergence.",
+    "change": "Call the same helper at the same visit set from prefill_chunk_batched_segment (hashing p_hidden/p_blocks/p_residual/p_attn_in) and make the parity harness compare the two trails.",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2271-2273; grep dbg-entry only in record_segment; [M] iron:/tmp/dbg-pp2.log has 6 dbg-entry lines, all from the 6-token exact tail",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-20",
+    "title": "launch_prefill_copy_taps is scalar (one element per thread) vs upstream float4",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 1334,
+    "current": "total = B * HIDDEN and <<<(total+255)/256,256>>> (cuda/kernels_prefill.cu:1334-1337); upstream uses (B*HIDDEN)>>2 with float4 (origin/main:cuda/kernels_prefill.cu:2313-2316).",
+    "change": "Use the float4 form; relevant once MTP taps are live in batched prefill (A3-11).",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:1334-1337; origin/main:cuda/kernels_prefill.cu:2313-2316",
+    "confidence": "high"
+  },
+  {
+    "id": "A3-21",
+    "title": "wedit's wgemm still has upstream's uint4 scale read and missing cp.async zero-fill source size",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 521,
+    "current": "wg_cp_async4 has no src_bytes operand (cuda/kernels_prefill.cu:521-523) and the MXFP8 inner loop reads a full uint4 then selects 2 halves (cuda/kernels_prefill.cu:727-730), which upstream replaced with two uint16 loads (4x less SMEM traffic) at origin/main:cuda/kernels_prefill.cu:929-934.",
+    "change": "Take upstream's two hunks verbatim; they are self-contained inside p_wgemm_kernel's device helpers.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:521-523; cuda/kernels_prefill.cu:727-730; origin/main:cuda/kernels_prefill.cu:929-934",
+    "confidence": "high"
+  }
+]

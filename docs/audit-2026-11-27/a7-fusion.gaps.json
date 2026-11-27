@@ -1,0 +1,123 @@
+[
+  {
+    "id": "F1-cluster-attn",
+    "title": "Collapse the 3/4-launch decode attention chain into one cluster kernel",
+    "file": "src/engine.zig",
+    "line": 2425,
+    "current": "Per visit: mega_local_sconv_prep_store_kernel (or mega_global_sconv_prep_store_kernel) at engine.zig:2406/2381, then global_attn_bulk_splitk_kernel + local_tail_attn_tc_kernel + attn_merge_sink_gate_kernel dispatched from cuda/kernels_inkling.cu:2573-2579. 3 launches local, 4 launches global, with a split_buf round-trip of 212,160 B (17 splits) / 1,010,880 B (81 splits) per visit (kernels_common.cuh:309-313).",
+    "change": "Replace the whole chain with one thread-block-cluster kernel: grid dim3(16, NUM_KV_HEADS) with cluster dim 16 for global layers and dim3(8, NUM_KV_HEADS)/cluster 8 for local layers; each rank owns a slice of the window, reduces (m,d,o) through distributed shared memory, and the rank that owns the sink/gate writes attn_gated_h. Removes 2 launches/visit local, 3/visit global (104/token) and the entire 33.15 MB/token split_buf round trip. Reference implementation: forks/squid5090 origin/main cuda/kernels_inkling.cu:3224 (attn_cluster_decode_kernel) + launcher :4071 + dispatch :4030-4051 (cudaFuncSetAttributeNonPortableClusterSizeAllowed, CS=16/8), called from origin/main src/engine.zig:2539.",
+    "priority": "P0",
+    "evidence": "cuda/kernels_inkling.cu:2570-2579 (BULK_THREADS=64, LOCAL_THREADS=128 at B=1, three separate launches inside dispatch_tc_attn_b); cuda/config.hpp:97-99 (KV_SPLIT_K=64, KV_LOCAL_SPLITS=17, KV_TOTAL_SPLITS=81); cuda/kernels_common.cuh:309-313 (split_buf layout 24 heads x 8 x 81 slots); cuda/kernels_inkling.cu:1034-1054 (merge walks splits in ascending id and skips d<=0 -> reduction order changes under a 16-way tree). 33,146,880 B/token = 40*2*212160 + 8*2*1010880.",
+    "confidence": "high"
+  },
+  {
+    "id": "F3-router-into-attn-post",
+    "title": "Fold route_logits into mega_attn_post_mlp_in (48 launches + 221 KB/token)",
+    "file": "src/engine.zig",
+    "line": 2490,
+    "current": "mega_attn_post_mlp_in_kernel writes mlp_normed_h (4,608 B, cuda/kernels_inkling.cu:2069) and the next launch, route_logits_nvfp4_parallel_kernel (cuda/kernels_inkling.cu:1254, grid dim3(64) x 32 thr), reads it back to produce 128 logits.",
+    "change": "Compute the 128 router logits inside mega_attn_post_mlp_in_kernel: the kernel already holds the full 2,304-value vector in registers (576 threads x float4, cuda/kernels_inkling.cu:1967) and can give each of its 18 warps ~7 experts to dot (128 x 2304 / 576 threads = 512 MACs/thread) with the same lane-strided order used at kernels_inkling.cu:1216-1240, then write router_logits and let route_select_and_group_kernel stay a separate 1-CTA dependent launch. Net: 2 launches -> 2 but 1 fewer barrier per visit, and the 4,608 B write+read disappears.",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2451 (producer) and :2490 (consumer); cuda/kernels_inkling.cu:1945-2073 (kernel holds the full vector, writes it at :2069); cuda/kernels_inkling.cu:1254-1245 region (per-expert dot loop); cuda/kernels_inkling.cu:1319 (route_select_and_group_kernel is a strictly dependent 1-CTA top-8). 48*4608 = 221,184 B/token.",
+    "confidence": "medium"
+  },
+  {
+    "id": "F4-kv-gemv-into-sconv-store",
+    "title": "Give K/V their own per-head CTA and fuse the sconv+clip+KV-store in (48 launches + 786 KB/token)",
+    "file": "src/engine.zig",
+    "line": 2369,
+    "current": "qkvrg_fused_nvfp4_b1_pdl_kernel (grid dim3(1075), cuda/kernels_gemv.cu:1677-1684) writes k_proj and v_proj (4,096 B each) to global; the very next launch, mega_local/global_sconv_prep_store_kernel (cuda/kernels_inkling.cu:1827/1686), reads them back per KV head to run the 4-tap FIR, the clip factor and the KV store.",
+    "change": "Split the K and V streams out of qkvrg into the 16 CTAs that already own 'head h of k' and 'head h of v' (blocks 48-63 of the 64-CTA prep kernel, cuda/kernels_inkling.cu:1870-1905): each such CTA computes its own 128 rows of the GEMV from the 2,304-half input, applies the FIR from the ring, and stores the KV row immediately. Q/R/gate stay in the 1075-CTA qkvrg. Removes 1 launch and 8,192 B write + 8,192 B read per visit.",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2369 -> :2406 (producer/consumer pair, no other reader of k_proj/v_proj); cuda/kernels_inkling.cu:1851-1905 (kind_id 48-55 = k head, 56-63 = v head, each 128 threads = one head); :1878-1881 (FIR taps c*4+tap from the ring); :1887 (store, quantised anyway so GEMV order is not parity-critical); 48*(8192+8192) = 786,432 B/token.",
+    "confidence": "medium"
+  },
+  {
+    "id": "F5-cluster-controller-occupancy",
+    "title": "Replace the 3-CTA/1-CTA controller launches with a 16-CTA-per-stream cluster (occupancy, 0 bytes)",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2754,
+    "current": "mega_controller_nvfp4_kernel runs with grid dim3(B=1, 3) = 3 CTAs of 1024 threads for the q/k/v messages (launch at cuda/kernels_inkling.cu:2754) and dim3(1,1) = 1 CTA for the MLP message (src/engine.zig:2483). Each CTA streams ~295 KB of NVFP4 weights (down 147,456 B + forget 73,728 B + gain 73,728 B), so the kernel touches 3-4 SMs out of 36.",
+    "change": "Port the upstream 16-CTA DSMEM cluster controller to NVFP4: CTRL_CL=16 channels/CTA, 144 rows per CTA, dynamic smem 2 x (144 x 144 B) = 41,472 B, weights prefetched with cp.async before pdl_wait, cluster-wide barriers for the two RMSNorm reductions, grid dim3(16 * n_streams). Reference: forks/squid5090 origin/main cuda/kernels_inkling.cu:2669-2676 (constants), :2677 (controller_cluster_bf16_kernel), :2964-2981 (launch_pdl_cluster, grid dim3(CTRL_CL*n_streams), 256 thr, cluster 16), comment at :286. Keeps 2 launches, removes no bytes; the win is 3 -> 48 CTAs and PDL overlap.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_inkling.cu:1438 (launch_bounds 1024), :1449 (s = blockIdx.y), :2727-2756 (launcher, dim3(B, n_streams) at :2754); src/engine.zig:2328 and :2483 (both call sites); the 4 messages cannot be one launch because the MLP stream's input mlp_in is produced by src/engine.zig:2451 after attention (dependency chain ctrl(qkv) -> attn -> attn_post -> ctrl(mlp)).",
+    "confidence": "medium"
+  },
+  {
+    "id": "F2-graph-outer-segments",
+    "title": "Capture segments 0-6 and 42-48 in CUDA graphs (138 eager launches/token)",
+    "file": "src/pp2_engine.zig",
+    "line": 653,
+    "current": "graph_segment is true only when layout==middle12_reverse and range.device==0 and begin==6 and end==42; the 12 outer visits (0-5 and 42-47, both on GPU1) are enqueued kernel-by-kernel every token: 2 x 67 = 134 visit-chain launches plus embed_norm, the final post and the 2 lm_head stages = 138 eager launches per token on GPU1.",
+    "change": "Extend the capture condition to the two GPU1 ranges (begin==0/end==6 and begin==42/end==48). engine.ensure_segment_graph (src/engine.zig:2747) already only needs a device-local range with fixed B=1 shapes, and the final visit's lm_head + inc_pos are already captured in the single-GPU b1 graph (src/engine.zig:2735-2742). Measured bound on the payoff: BASELINE.md records 113.68 tok/s for 6/12/6 with only the middle segment graphed vs 112.36 tok/s for 12:12 with graphs fully off, so 6 entire eager segments cost 1.2% - the two remaining segments are worth <=1%.",
+    "priority": "P2",
+    "evidence": "src/pp2_engine.zig:653-659 (condition), :640-676 (per-range dispatch loop); src/engine.zig:2735-2742 (full b1 graph already includes record_target_forward + inc_pos_and_copy_tok); src/pp2.zig:222-226 (reverse ranges 0-6/6-42/42-48); BASELINE.md layout-comparison table (113.68 vs 112.36 tok/s, graphs on vs off); 590-452 = 138 launches, all on GPU1 and all outside a graph.",
+    "confidence": "high"
+  },
+  {
+    "id": "F6-dead-f32-writes",
+    "title": "Stop writing f32 attn_in and f32 mlp_normed on non-prior NVFP4 visits (442 KB/token, free)",
+    "file": "src/engine.zig",
+    "line": 2217,
+    "current": "On local non-prior visits the entry kernel writes attn_in[0] f32 (9,216 B, engine.zig:2217 -> kernels_inkling.cu:2438 store_f4_and_h4) and attn_post writes mlp_normed f32 (9,216 B, engine.zig:2463 -> kernels_inkling.cu:2070-2072); in NVFP4 mode the only consumers are the *_h half copies (engine.zig:2369 reads attn_in_h, :2490 reads mlp_normed_h).",
+    "change": "Add an explicit write_f32 flag (or pass a null f32 target) for visits where use_half_dense is true and the visit is not a segment boundary and not visit 47. attn_in[0] must still be written on the last visit of a segment (peer-copied at src/pp2_engine.zig:729-731) and mlp_normed on visit 47 (lm_head input, engine.zig:2640). Zero numerical change; ~23-24 visits x 9,216 B x 2 tensors.",
+    "priority": "P2",
+    "evidence": "src/engine.zig:2217 and :2225-2227 (o0..o2 = attn_in), :2369 (reads attn_in_h only), :2463-2464 (f32 and half targets), cuda/kernels_inkling.cu:2438 (store_f4_and_h4 always writes the f32 arm), :2070-2072 (f32 store with no half guard), src/pp2_engine.zig:729-731 (boundary peer copy of attn_in[0]). attn_gated f32 is already correctly skipped: engine.zig:2434 passes null.",
+    "confidence": "high"
+  },
+  {
+    "id": "F7-export-fp32-pre-norm",
+    "title": "No way to obtain the FP32 pre-norm mix (vLLM parity mode) — add an explicit store",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2405,
+    "current": "The depth-attention weighted sum v (cuda/kernels_inkling.cu:2406-2414) is normalised in registers at :2420-2437 and only the normed output is stored. Same in fused_depth_norm_kernel (:233-260, s_val stays in __shared__) and mega_attn_post_mlp_in_kernel (:1996-2005, :2052-2069). The only FP32 side-product that is written is partial_out = rmsnorm(hidden) BEFORE depth attention (:2366-2369).",
+    "change": "Add a nullable pre_norm_out f32 target to mega_mlp_post_next_depth_norm_kernel and mega_attn_post_mlp_in_kernel and store v (and the attn-side mixed vector) before the norm multiply, gated by an env/flag so the default path is byte-identical. Cost when enabled: +9,216 B store per site per visit (442 KB/token) and 9,216 B extra VRAM per engine.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:2406-2438 (v computed then multiplied by s2*nw, no pre-norm store), :233-260 (fused_depth_norm_kernel s_val in smem), :1996-2005 and :2052-2069 (attn side), :2366-2369 (partial_out is the pre-depth-attn norm, not the mix).",
+    "confidence": "high"
+  },
+  {
+    "id": "F8-moe-up-down",
+    "title": "MoE up->down round trip is 1.77 MB/token; fusing it costs 144 CTAs -> 8, do not do it first",
+    "file": "src/engine.zig",
+    "line": 2514,
+    "current": "moe_up_tc_kernel (grid dim3(144, 8), 576 thr) writes moe_act_h = 8 slots x 1152 f16 = 18,432 B; moe_down_tc_kernel (grid dim3(144), 576 thr) reads all 8 slots back and reduces them in registers (engine.zig:2141, cuda/kernels_gemv.cu:1518-1600).",
+    "change": "Not recommended as a first move: the down-side reduction is already fused, and closing the up->down hop needs all 1,152 intermediate columns of one expert inside one CTA, i.e. 144 CTAs/slot -> 1 CTA/slot = 8 CTAs total on 36 SMs, while the expert weights are the largest weight stream in the model (8 experts x 1.3 MB fp4 = 10.6 MB/token). Recorded for completeness with the arithmetic so it is not re-proposed as a cheap win.",
+    "priority": "P2",
+    "evidence": "src/engine.zig:2514-2515 and the comment at :2141 (moe_slotted = 0 because moe_down_tc sums 8 slots in registers); cuda/kernels_gemv.cu:1778 (grid (2*INTERMEDIATE/MOE_TILE, B*TOP_K)), :1791 (grid HIDDEN/MOE_TILE), :1355-1360 (MOE_TILE=16, 18 warps); 48*2*18,432 = 1,769,472 B/token.",
+    "confidence": "medium"
+  },
+  {
+    "id": "F9-merge-wo",
+    "title": "attn_gated_h -> w_o boundary needs a 24-CTA cluster; upstream left it unfused",
+    "file": "src/engine.zig",
+    "line": 2444,
+    "current": "attn_merge_sink_gate_kernel (24 CTAs of 128 thr) writes attn_gated_h (6,144 B) which linear_nvfp4_f32_kernel (576 CTAs) reads as the w_o GEMV input.",
+    "change": "Low value: w_o's K = 3,072 is the concatenation of the 24 head outputs, so a fused form needs a 24-CTA cluster plus a second reduction over 2,304 rows. Upstream's cluster-attention refactor deliberately still launches w_o separately (origin/main src/engine.zig:2539 onward), so the pragmatic version is F1 only: after clustering, attn_gated_h stays in L2 and this boundary costs ~0 HBM bytes.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_inkling.cu:1004-1055 (merge kernel, 24 x 128), src/engine.zig:2444 (w_o), :2435 (writes only the half copy in nvfp4 mode); 48*12,288 = 589,824 B/token.",
+    "confidence": "medium"
+  },
+  {
+    "id": "F10-dead-sconv-kernels",
+    "title": "Four decode-path kernels are dead code (static_sconv, dynamic_sconv, attn_prep_store, depth_attn)",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 505,
+    "current": "static_sconv_kernel (:505), dynamic_sconv_kernel (:535), attn_prep_store_kernel (:571) and launch_depth_attn (:2483) are compiled but never called: src/cuda.zig declares 38 squid_launch_* externs and none of these four, and src/engine.zig never references them. The live decode path inlines the 4-tap FIR via sconv_apply_f4 (:1586) inside the two mega epilogue kernels.",
+    "change": "Delete the four kernels/launchers (and their kernels.hpp prototypes at :130/:182/:193/:209) so a future reader does not mistake them for the live sconv path. No behaviour change.",
+    "priority": "P3",
+    "evidence": "cuda/kernels.hpp:130,182,193,209 vs src/cuda.zig (no externing); grep for the names finds no caller in src/*.zig; cuda/kernels_inkling.cu:1586-1616 (sconv_apply_f4) called at :1983 and :2347.",
+    "confidence": "high"
+  },
+  {
+    "id": "F11-debug-d2h-in-graph",
+    "title": "Env-gated debug hashes would break graph capture if ever enabled on the live unit",
+    "file": "src/engine.zig",
+    "line": 2036,
+    "current": "debug_print_visit_state / debug_print_entry_state / debug_print_boundary_state / debug_print_final_state are called unconditionally inside record_segment (:2304, :2518, :2538, :2673) and each performs 4-7 cudaMemcpyAsync D2H plus cudaStreamSynchronize, returning early only when the matching SQUID_DEBUG_* env var is unset.",
+    "change": "Hoist the tiger.getenv check out of the hot path (or assert the env vars are unset when use_graphs), because cudaStreamSynchronize inside a capture is an error: setting SQUID_DEBUG_VISIT_STATE on the live nvfp4+graphs unit would fail capture rather than print hashes.",
+    "priority": "P3",
+    "evidence": "src/engine.zig:2037-2052 (early return on unset env, then D2H copies + stream_sync), :2304/:2518/:2538/:2673 (call sites, all inside record_segment), :2747-2760 (graph capture path).",
+    "confidence": "medium"
+  }
+]

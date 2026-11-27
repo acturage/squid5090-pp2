@@ -1,0 +1,156 @@
+[
+  {
+    "id": "G01",
+    "title": "LM_HEAD_BLOCKS=680 is a 4x170 grid and the stride of the argmax scratch",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 855,
+    "current": "constexpr int LM_HEAD_BLOCKS = 680; used as grid at :1728,:1732,:1737,:1740 AND as scratch stride at :1026-1027,:1169-1170 AND as stage-2 loop bound at :1192-1193",
+    "change": "Carry as a GpuProfile field: add int blocks to lm_head_stage1_kernel / lm_head_nvfp4_mma_stage1_kernel / lm_head_stage2_argmax_kernel, replace all six LM_HEAD_BLOCKS index/loop uses with blocks, and launch dim3(gpu.lm_head_blocks). 36-SM value = sm_count*4 = 144; allocation already allows <=1024 (src/engine.zig:2978).",
+    "priority": "P0",
+    "evidence": "cuda/kernels_gemv.cu:855,1026,1027,1169,1170,1192,1193,1728,1732,1737,1740; src/engine.zig:486,2978 reserves b*1024 slots; 680/170=4.0 exactly",
+    "confidence": "high"
+  },
+  {
+    "id": "G02",
+    "title": "MARKOV_BLOCKS=340 is a 2x170 grid coupled to four scratch planes and the stage-2 bound",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 638,
+    "current": "constexpr int MARKOV_BLOCKS = 340; // 2 blocks/SM (16 rows/block = 5440 concurrent rows -> 0% tail!) -- comment is an explicit 170-SM derivation",
+    "change": "GpuProfile field. Add int blocks to markov_fold_argmax_stage1_kernel and markov_fold_argmax_stage2_kernel, replace blk_* plane carve (:892-895) and the i<MARKOV_BLOCKS reduction loop (:756) with blocks. 36-SM value = sm_count*2 = 72.",
+    "priority": "P0",
+    "evidence": "cuda/kernels_dspark.cu:638,736-739,756,892-895,991,995; 340/170=2.0",
+    "confidence": "high"
+  },
+  {
+    "id": "G03",
+    "title": "KV_SPLIT_K=64 yields 512 CTAs = 170*3+2, which costs a full wave on a 5090 and is better tuned for a 36-SM part",
+    "file": "cuda/config.hpp",
+    "line": 97,
+    "current": "constexpr int KV_SPLIT_K = 64; // 8 KV heads x 64 bulk splits = 512 CTAs (3.0 blocks/SM!) -> 512 = 510+2",
+    "change": "Derive from the profile: kv_split_k = (sm_count * bpsm_splitk) / NUM_KV_HEADS, and drive KV_TOTAL_SPLITS (cuda/config.hpp:99) plus the merge kernel from it. 36-SM target = 18 -> 144 CTAs (4 waves at 100% for bpsm=4).",
+    "priority": "P1",
+    "evidence": "cuda/config.hpp:97,99; launches at cuda/kernels_inkling.cu:2573, cuda/kernels_dspark.cu:918,921,924; ceil(512/(170*3))=2 waves at 50.2% util vs ceil(512/(36*3))=5 waves at 94.8%",
+    "confidence": "high"
+  },
+  {
+    "id": "G04",
+    "title": "DSPARK_UNEMBED_BLOCKS=680 is a 4x170 grid (grid-stride, safe to change)",
+    "file": "cuda/kernels_dspark.cu",
+    "line": 448,
+    "current": "constexpr int DSPARK_UNEMBED_BLOCKS = 680; // Persistent 680-block SMEM NVFP4 base_logits",
+    "change": "GpuProfile field, launch dim3(gpu.unembed_blocks). Body already strides by gridDim.x (:469) so only the launch changes. 36-SM value = sm_count*4 = 144.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_dspark.cu:448,469,967,968-973",
+    "confidence": "high"
+  },
+  {
+    "id": "G05",
+    "title": "Zero device queries at the audited baseline; 0 of 137 launch sites consult any device property",
+    "file": "cuda/cuda_abi.cu",
+    "line": 455,
+    "current": "At ad59ef8 no cudaGetDeviceProperties / multiProcessorCount / cudaDeviceProp / cudaOccupancy* exists anywhere in src/ or cuda/. Commit 0868304 on branch p0-gpu-profile adds squid_cuda_gpu_props (cuda/cuda_abi.cu:455) but it is only printed (src/engine.zig:301-327) and consumed by nothing.",
+    "change": "Make the existing scaffold load-bearing: extend GpuProfile with cudaOccupancyMaxActiveBlocksPerMultiprocessor results per kernel config, store it on Engine (per device, filled at src/engine.zig:361), and wire the nine launchers listed in report.md 7.3.",
+    "priority": "P0",
+    "evidence": "grep -rn 'cudaGetDeviceProperties|multiProcessorCount|cudaDeviceProp' src/ cuda/ tools/ -> empty; geometry.csv column device_props_consulted = NO for all 137 rows; src/engine.zig:301,361; cuda/cuda_abi.cu:455,458; src/pp2_engine.zig:72-86",
+    "confidence": "high"
+  },
+  {
+    "id": "G06",
+    "title": "mega_* kernels launch one 576-thread CTA at decode batch B=1",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2816,
+    "current": "launch_pdl(mega_attn_post_mlp_in_kernel, dim3(B), 576, stream, ...) and mega_mlp_post_res_kernel dim3(B) at :2825; at B=1 that is 1 CTA = 0.6% of a 170-SM card, 2.8% of a 36-SM card",
+    "change": "Not an SM-count fix: the grid never grows with SMs. Requires splitting HIDDEN (2304) across CTAs, e.g. dim3(B, HIDDEN/576) with a block-level partial out. Out of scope for a geometry-only change; record so it is not mistaken for a profile target.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_inkling.cu:2816,2825,2793; __launch_bounds__(576) at :1944,2076,2309",
+    "confidence": "high"
+  },
+  {
+    "id": "G07",
+    "title": "static_assert(SMEM <= 101376) hardcodes the sm_120 opt-in shared-memory limit",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 567,
+    "current": "static_assert(K % WK == 0 && SMEM <= 101376);",
+    "change": "Compare against GpuProfile::smem_per_block_optin (a runtime check at dispatch_wgemm_tm, cuda/kernels_prefill.cu:817-822) so the same source reports a clear error on a part with a smaller opt-in limit instead of failing to compile for the wrong reason.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:551-568,817-822; p_wgemm dynamic smem 82944..99328 B",
+    "confidence": "medium"
+  },
+  {
+    "id": "G08",
+    "title": "No cluster launch support anywhere, and no cluster capability query",
+    "file": "cuda/kernels_common.cuh",
+    "line": 48,
+    "current": "The only launch attribute in the tree is cudaLaunchAttributeProgrammaticStreamSerialization (:48-53). No cudaLaunchAttributeClusterDimension, no __cluster_dims__, no cudaOccupancyMaxPotentialClusterSize.",
+    "change": "Nothing to remove (nothing uses clusters). When the LM-head / markov / dspark cross-CTA reductions are revisited, query cluster_max from the profile first: the 340/680 grids cannot express a >8 cluster on a 36-SM part.",
+    "priority": "P2",
+    "evidence": "grep -rn 'Cluster|cluster|__cluster_dims__|cudaFuncAttributeNonPortableClusterSizeAllowed' cuda/ src/ build.zig tools/ -> empty; cuda/kernels_common.cuh:48-53",
+    "confidence": "high"
+  },
+  {
+    "id": "G09",
+    "title": "ctrl_up_merge grid dim3(36,n_streams)=108 CTAs cannot fill a 170-SM card; the 36 is HIDDEN/64, not an SM count",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2536,
+    "current": "ctrl_up_merge_batched_kernel<<<dim3(36, n_streams), 256>>> with comment at :408 '36 * 3 = 108 blocks at B=1 -> full RTX 5090 bandwidth!'; on 170 SMs peak SM coverage is 108/170 = 63.5%",
+    "change": "Leave the 36 (it is HIDDEN/64 output rows). Fix the comment, which reads as an occupancy claim. Only revisit if the kernel turns out not to be HBM-bound.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:408,2536,2680; 108/170=0.635, 108/36=3.0 exactly",
+    "confidence": "high"
+  },
+  {
+    "id": "G10",
+    "title": "ctrl_down / ctrl_down_nvfp4 grids (16 and 32 per stream) use at most 28% / 56% of a 5090",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2527,
+    "current": "dim3(16, n_streams) x 128 thr = 48 CTAs (BF16) and dim3(32, n_streams) x 32 thr = 96 CTAs (NVFP4) for the 2304->64 controller down projection",
+    "change": "Do not make SM-derived; 16/32 come from the projection width. If more parallelism is wanted the fix is a different down-projection tiling, not a grid clamp.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_inkling.cu:2527-2534,2679",
+    "confidence": "high"
+  },
+  {
+    "id": "G11",
+    "title": "KV_LOCAL_SPLITS=17 gives 136 CTAs, fewer than the 170 SMs of the card it was tuned on",
+    "file": "cuda/config.hpp",
+    "line": 98,
+    "current": "constexpr int KV_LOCAL_SPLITS = 17; // 17 x 64 = 1088 >= 1024+8 (1 single tile per CTA!) -> 8*17 = 136 CTAs; 34 SMs idle on a 5090",
+    "change": "Keep 17 (tile-derived: ceil(1032/64)). Optionally add a second split dimension only if the local tail is measured to matter; on a 36-SM part it is already 4 waves at 94.4%.",
+    "priority": "P2",
+    "evidence": "cuda/config.hpp:98,99; launch cuda/kernels_inkling.cu:2576; 136/170=0.8",
+    "confidence": "high"
+  },
+  {
+    "id": "G12",
+    "title": "The nine launcher declarations that must carry GpuProfile are all in kernels.hpp",
+    "file": "cuda/kernels.hpp",
+    "line": 44,
+    "current": "launch_lm_head_argmax (:44), launch_moe_gate_up_h (:88), launch_moe_down_h (:98), launch_controller_merge_batched (:164), launch_relative_attention_gated (:226), launch_controller_nvfp4_batched (:269), launch_controller_mega_nvfp4 (:286), launch_dspark_commit (:414), launch_dspark_draft (:431) all take explicit scalars and no profile",
+    "change": "Add `const GpuProfile& gpu` to these nine declarations plus their definitions in kernels_gemv.cu / kernels_inkling.cu / kernels_dspark.cu. Kernel bodies unchanged: they already stride by gridDim.x.",
+    "priority": "P1",
+    "evidence": "cuda/kernels.hpp:44,88,98,164,226,269,286,414,431; cuda/kernels.hpp only POD is ExpertGroups at :14",
+    "confidence": "high"
+  },
+  {
+    "id": "G13",
+    "title": "p_flash_attn '1 wave' comments are 128-CTA claims, not 170-SM claims",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 1397,
+    "current": "// Local SWA (BF16): Q_TOK=16 (... -> 128 CTAs for B=256 = 1 wave!) and // Global (... -> 128 CTAs for B=512 = 1 wave!). 128 CTAs covers 128/170 = 75% of a 5090 at bpsm=1.",
+    "change": "If these comments drive tuning decisions they are misleading; either reword as 'B/16 tiles, one per self-attn chunk' or make the grid comment profile-dependent. No code change implied.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_prefill.cu:1397-1403; grids dim3(NUM_KV_HEADS,(B+15)/16) at :1398 and dim3(NUM_KV_HEADS,(B+31)/32) at :1403",
+    "confidence": "high"
+  },
+  {
+    "id": "G14",
+    "title": "attn_prep_store and the mega sconv/prep kernels cap at 64 CTAs at B=1",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2559,
+    "current": "attn_prep_store_kernel<<<dim3(B,64),128>>> (:2559), mega_global_sconv_prep_store_kernel dim3(64,B) (:2767,:2771,:2775), mega_local_sconv_prep_store_kernel dim3(64,B) (:2805), route_logits_parallel_kernel<<<64,64>>> (:2626)",
+    "change": "The 64 is a KV/Q chunk count (KV_DIM/16), so leave it; note that at B=1 these are 64-CTA launches = 37.6% of a 5090, which is a decomposition limit rather than a profile limit.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_inkling.cu:2559,2626,2767,2771,2775,2805; 64/170=0.376",
+    "confidence": "high"
+  }
+]

@@ -1,0 +1,167 @@
+[
+  {
+    "id": "A5-01",
+    "title": "No decode-stage profiler: MoE cost per visit is unmeasurable on iron",
+    "file": "src/engine.zig",
+    "line": 1357,
+    "current": "Only prefill has a stage profiler (SQUID_PROF_PREFILL at :1357, printf with moe={d:.2}ms at :1863). There is no equivalent for the decode loop (record_segment), and iron has no nsys/ncu installed.",
+    "change": "Add SQUID_PROF_DECODE around route/up/down inside record_segment (pattern copy of :1357/:1863), printing route_ms, up_ms, down_ms and the per-visit unique-expert count U.",
+    "priority": "P0",
+    "evidence": "src/engine.zig:1357 SQUID_PROF_PREFILL; :1863 '[prof-prefill ... moe={d:.2}ms]'; `ssh iron 'which nsys ncu'` returns nothing; 2265411 BASELINE.md shows layout A/B was decided without per-stage data",
+    "confidence": "verified"
+  },
+  {
+    "id": "A5-02",
+    "title": "moe_down_tc_kernel is register-limited to 1 CTA/SM, so 144 CTAs = exactly 4 waves on 36 SMs",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 1518,
+    "current": "moe_down_tc_kernel<0> compiles to REG:80 (FMT1: 94), SHARED:43,844, 576 threads => 46,080 regs/CTA > 65,536/2, i.e. one resident CTA per SM (18 warps). Grid is dim3(144) (:1791), so on this 36-SM part the kernel runs 4 serial waves with no drain/fill overlap; the geometry was tuned for a 170-SM RTX 5090 where 144 CTAs is a single wave.",
+    "change": "Add __launch_bounds__(576, 2) (or cap registers to <=56) on moe_down_tc_kernel so two CTAs are resident: 144 CTAs -> 2 waves. Keep the fixed k=0..7 accumulation order at :1618-1627 so determinism is preserved; verify STACK:0 after the change.",
+    "priority": "P1",
+    "evidence": "cuobjdump --dump-resource-usage on iron's zig-out/bin/squid5090: moe_down_tc_kernelILi0EE REG:80 SHARED:43844, ILi1EE REG:94; cuda/kernels_gemv.cu:1791 dim3 grid(HIDDEN / MOE_TILE); UP:LEARNINGS.md:135 documents the 144-CTA down kernel as 5090 tuning; ledger.jsonl v6-neg-halfwarp-gu shows occupancy-motivated regressions are real (+50us)",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-03",
+    "title": "Single-wave down kernel: 288 threads, MOE_DOWN_PAR=1, ybuf shrunk below 25 KB",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 1533,
+    "current": "ybuf[TOP_K*MOE_MAXM][MOE_TILE][MOE_MAXM] = 64*16*8*4 = 32,768 B of the 43,844 B static smem; with 576 threads and 80 regs the kernel cannot go below 2 waves even after a register cap.",
+    "change": "Cut ybuf to <=25 KB (16 partials in the style of the up kernel's tile_out[16][9], or 8 slots), drop to 288 threads / 9 warps with MOE_DOWN_PAR=1: 288 thr at <=56 regs gives 4 CTAs/SM => 144 CTAs = 1.00 wave.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_gemv.cu:1533 ybuf declaration; occupancy arithmetic: 65536/(288*56)=4 CTAs, 102400/25000=4 CTAs => 144 resident = 144 CTAs",
+    "confidence": "medium"
+  },
+  {
+    "id": "A5-04",
+    "title": "Up-projection grid is not compacted: B*TOP_K slot CTAs, 44% launch-and-return at B=8",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 1778,
+    "current": "launch_moe_gate_up_h uses dim3((2*INTERMEDIATE)/16, B*TOP_K) = (144,8) at B=1 and (144,64) at B=8. The kernel deduplicates via moe_slot_mask + 'if (__ffsll(mask)-1 != slot) return;' (:1468-1469), so at B=8 only U*144 of 9216 CTAs do work and ~4032 CTAs (44%) are pure no-ops; at B=1 the 1152-CTA grid is 16 waves of 72 resident CTAs.",
+    "change": "Fold the slot axis into a per-CTA loop: grid (144,1), read the unique-expert list from the device-side ExpertGroups the router already builds, and loop U experts inside the CTA. Same DRAM traffic, 8x fewer CTA launches at B=1 and ~4000 fewer no-ops at B=8.",
+    "priority": "P1",
+    "evidence": "cuda/kernels_gemv.cu:1778 grid; :1469 early return; :1777 groups parameter ignored; u(8)=4.5 => U~36 of 64 slots (UP:LEARNINGS.md:119)",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-05",
+    "title": "ExpertGroups is allocated and passed but never populated on the decode path",
+    "file": "src/engine.zig",
+    "line": 2458,
+    "current": "squid_launch_route_topk_nvfp4 (:2458) and squid_launch_route_topk (:2470) are called with groups = null, so route_select_and_group_kernel skips its B>1 group-building branch and never writes ExpertGroups; self.exp_groups (allocated at :446) is still handed to squid_launch_moe_gate_up_h at :2482 where the C side ignores it (cuda/kernels_gemv.cu:1777).",
+    "change": "Pass self.exp_groups on the decode route call so the deduped, device-side expert list exists, then use it for the compacted up-launch (A5-04) and for a U counter (A5-01). Route_select_and_group_kernel already builds it (cuda/kernels_inkling.cu:1395-1424) but only under 'if constexpr (B_CONST > 1)'.",
+    "priority": "P1",
+    "evidence": "src/engine.zig:2458/2470 null groups; :446 exp_groups allocation; cuda/kernels_inkling.cu:1387 'if constexpr (B_CONST > 1)', :1415 sg.num_unique; cuda/kernels_gemv.cu:1777 'const ExpertGroups* /*groups*/'",
+    "confidence": "verified"
+  },
+  {
+    "id": "A5-06",
+    "title": "Verify batches (B=K+1) are hard-disabled in PP2, so the M=8 MoE shape is never used",
+    "file": "src/pp2_engine.zig",
+    "line": 440,
+    "current": "generate_with_hint discards num_drafts ('_ = num_drafts_in;' :440), decode always calls run_forward(1, true) (:563), graph capture is gated on batch_size == 1 (:653), and src/main.zig:259-261 forces mtp=0 with '[pp2] MTP disabled for the correctness prototype'.",
+    "change": "Wire speculative verify across the two stages: carry batch_size and num_drafts through PP2Engine, capture a B_graph for the 6/12/6 middle loop, and enable --mtp for PP2. Precondition: A5-02/A5-04 so the B=8 MoE does not waste 44% of its CTAs. Expected 1.63-1.78x fewer expert bytes per token at u(8)=4.5-4.9.",
+    "priority": "P0",
+    "evidence": "src/pp2_engine.zig:440, :563, :653; src/main.zig:259-261; UP:LEARNINGS.md:119 u(4)~2.8, u(8)~4.5-4.9; ledger.jsonl v6-final-p1-nvfp4-0 220.3 -> v6-final-p1-nvfp4-3 372.8 tok/s (1.69x) on the same lineage",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-07",
+    "title": "Streaming weight loads lost the CUDA 13.4 L2::evict_first policy",
+    "file": "cuda/kernels_common.cuh",
+    "line": 56,
+    "current": "ld_stream_u4 (:56), ld_stream_u2 and ld_scale_u8 (:78) / ld_scale_u16 emit plain 'ld.global.nc.L1::no_allocate.L2::256B'; the file still carries the note 'L2::cache_hint is intentionally omitted on CUDA 13.1 due to ptxas 13.1 bug' (:16).",
+    "change": "Port UP:cuda/kernels_common.cuh:32-46 and :72-127: createpolicy.fractional.L2::evict_first plus L2::cache_hint on the streaming loads. iron runs CUDA 13.4, so the 13.1 ptxas blocker no longer applies. Affects every MoE expert weight read on both decode and prefill.",
+    "priority": "P2",
+    "evidence": "cuda/kernels_common.cuh:16, :56, :78; UP:cuda/kernels_common.cuh:32-46 l2_policy_evict_first, :80 ld_stream_u4 with cache_hint, :121 ld_scale_u8; iron CUDA 13.4 at /opt/cuda",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-08",
+    "title": "Router costs two launches per visit; the select kernel runs on one warp",
+    "file": "cuda/kernels_inkling.cu",
+    "line": 2652,
+    "current": "route_logits_nvfp4_parallel_kernel<<<64,32>>> (:2652) followed by route_select_and_group_kernel<<<1,B*32>>> (:2654). At B=1 the second kernel is a single 32-thread block performing 8 sequential top-k passes (:1345-1372) while 35 SMs idle; 2 of the 4 MoE launches per visit come from this pair.",
+    "change": "Fuse selection into the logits kernel epilogue (one launch), or port upstream's single-pass FP16 16-CTA cluster router (UP:cuda/kernels_inkling.cu:2525, dispatch :2986-3011). Saves 48 launches/token on GPU0.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_inkling.cu:2652-2655 launches; :1317-1426 select kernel with __launch_bounds__(B_CONST*32); :1345 top-k loop; UP:kernels_inkling.cu:2522-2525 single-pass cluster router",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-09",
+    "title": "Prefill MoE lacks the Blackwell block-scaled MMA path (upstream measured 2.47x)",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 593,
+    "current": "Prefill uses p_wgemm_kernel (:593-817): decode-to-SMEM FP16 mma.m16n8k16 with per-16/per-32 software scale application, and accumulates through per-slot out_slots writes (:799-807). No kind::mxf4nvf4/mxf8f6f4 block-scale MMA and no L2-resident atomicAdd accumulation.",
+    "change": "Three commits: (a) replace the 8-slot out_slots buffer with L2 atomicAdd + deterministic post-pass; (b) BK=128 with full 64 B sector loads; (c) block-scaled p_wgemm_blkscale_kernel per UP:cuda/kernels_prefill.cu:1135 (dispatch :2476-2506).",
+    "priority": "P2",
+    "evidence": "cuda/kernels_prefill.cu:593 p_wgemm_kernel, :799-807 slot stores, :821-822 grid; UP:cuda/kernels_prefill.cu:1135 p_wgemm_blkscale_kernel; UP:LEARNINGS.md:291 'moe: 94.5 -> 38.3 ms, 2.47x faster'",
+    "confidence": "high"
+  },
+  {
+    "id": "A5-10",
+    "title": "Prefill MoE grid is 4608 CTAs at 8 warps/SM (1 CTA/SM, 128 waves)",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 821,
+    "current": "grid = 256 * (2304/128) = 4608 CTAs of 256 threads with SMEM 92,160 B (WgCfg at :551-567) => one CTA per SM, i.e. 8 warps/SM and 4608/36 = 128 waves on this part.",
+    "change": "Re-tile for 36 SMs: either WG_TN=64 with 2 CTAs/SM, or raise TM to 64 and halve the CTA count, so waves drop by ~2x and warp occupancy rises above 8/SM. Measure with SQUID_PROF_PREFILL moe=ms.",
+    "priority": "P3",
+    "evidence": "cuda/kernels_prefill.cu:821 'int grid = 256 * NTILES_N'; WgCfg SMEM computation :568-590 with static_assert SMEM <= 101376; 4608/36 = 128",
+    "confidence": "medium"
+  },
+  {
+    "id": "A5-11",
+    "title": "Prefill expert dispatch uses atomicAdd cursors: reproducible values, irreproducible row order",
+    "file": "cuda/kernels_prefill.cu",
+    "line": 492,
+    "current": "p_sort_experts_kernel builds the per-expert histogram and scatter cursor with atomicAdd (:463, :492), so the order of rows inside an expert segment varies run to run. Values are unaffected because each row is an independent GEMM row and down accumulation is per-slot (:799-807), never cross-row.",
+    "change": "If bitwise-reproducible prefill is wanted, replace cursors with a per-block exclusive scan (deterministic ordering); otherwise document the current property in LEARNINGS so nobody debugs a 'nondeterminism' that is only layout.",
+    "priority": "P4",
+    "evidence": "cuda/kernels_prefill.cu:463 atomicAdd(&counts[..]); :492 int dst = atomicAdd(&cursors[e], 1); decode MoE has zero atomicAdd (grep of cuda/kernels_gemv.cu)",
+    "confidence": "verified"
+  },
+  {
+    "id": "A5-12",
+    "title": "No thread-block-cluster primitives, so upstream's cluster router/controller cannot be ported as-is",
+    "file": "cuda/kernels_common.cuh",
+    "line": 56,
+    "current": "PP2's kernels_common.cuh (685 lines) has no cluster_* / mapa.shared::cluster / mbarrier helpers, no warp_reduce_scatter, no block_sum_bcast and no launch_pdl_cluster.",
+    "change": "Port UP:cuda/kernels_common.cuh:739-881 (cluster_smem_u32, cluster_remote_u32, cluster_mb_*, cluster_st_async_f4, warp_reduce_scatter, block_sum_bcast, launch_pdl_cluster) as a prerequisite for A5-08's cluster-router option and for any 16-CTA DSMEM controller work.",
+    "priority": "P4",
+    "evidence": "PP2 cuda/kernels_common.cuh is 685 lines and byte-identical to upstream 3ee093c; UP:cuda/kernels_common.cuh:827 warp_reduce_scatter, :853 block_sum_bcast, :881 launch_pdl_cluster",
+    "confidence": "verified"
+  },
+  {
+    "id": "A5-13",
+    "title": "MXFP8 expert path (FMT=1) is compiled but unreachable; it is also not the old 8x uint2 variant",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 1364,
+    "current": "MoeFrag<1> is Mxfp8Chunk32{uint4 q0,q1; uint8 s} with load_mxfp8_chunk32 (:104-125): the same 32 B contiguous per-lane load as upstream's Lever-19 coalesced fragment, not upstream's older 8x uint2 form. PP2 forces --mode nvfp4 (src/main.zig:255) and converts L20-23 MXFP8 experts to NVFP4 at load (src/weights.zig:564), so FMT=1 never executes.",
+    "change": "Either delete the FMT=1 instantiation to cut binary/compile surface, or keep it and add a one-line comment stating it is unreachable under --pp2 and untested since the fork (so a future --mode exact PP2 port knows the risk).",
+    "priority": "P4",
+    "evidence": "cuda/kernels_gemv.cu:104, :117, :1364, :1373-1377; src/main.zig:255 '--pp2 requires --mode nvfp4'; src/weights.zig:564 squid_convert_mxfp8_to_nvfp4_experts; upstream 3ee093c MoeFrag<1> already had this shape",
+    "confidence": "verified"
+  },
+  {
+    "id": "A5-14",
+    "title": "At B=1 the TC MoE wastes 7 of 8 mma n-columns and reads only 20.7 KB per CTA",
+    "file": "cuda/kernels_gemv.cu",
+    "line": 1472,
+    "current": "mma.m16n8k16 n=8 is the token axis; at B=1 only column g=0 carries data (:1472 'on = (g < M) && ...'), so per-CTA useful work is 16 rows x 2304 K for one token against 20.7 KB of weight traffic. The kernel is memory-bound at B=1, so this is throughput-neutral today but it is why the whole design only pays off at B>1.",
+    "change": "No kernel change on its own; this is the quantitative argument for A5-06 (verify batches). If B>1 stays off the table, the alternative is a B=1-specific up kernel that drops MOE_MAXM to 1 and uses n=8 columns for 8 output rows instead.",
+    "priority": "P5",
+    "evidence": "cuda/kernels_gemv.cu:1472; :1505-1511 epilogue; per-CTA weight bytes 16*2304/2 + 16*2304/16 = 20,736 B",
+    "confidence": "medium"
+  },
+  {
+    "id": "A5-15",
+    "title": "Pipeline layout is not an MoE lever: 12/12 vs 6/12/6-reverse differs by 1.2% measured",
+    "file": "src/pp2.zig",
+    "line": 54,
+    "current": "device_for_layer puts the 36 repeated-block visits on GPU0 (6/12/6-reverse), which by bytes alone gives GPU0 a 347 tok/s MoE ceiling vs 521 tok/s for 12:12. But the committed measurement (2265411, BASELINE.md) shows 113.68 vs 112.36 tok/s, i.e. within 1.2%, so the step is latency/occupancy-bound rather than byte-bound.",
+    "change": "Do not rebalance as an MoE fix. Keep 12/12 as a concurrency baseline only (it leaves GPU1 idle less) and revisit after A5-01 makes per-stage time visible; the reverse layout is also an explicit thermal choice (:59).",
+    "priority": "P5",
+    "evidence": "src/pp2.zig:54-61 device_for_layer, :59 'thermal-direction reverse'; git show 2265411 BASELINE.md layout table 113.68 vs 112.36 tok/s (12/12 with graphs=off); byte arithmetic 36*35.83MB/448GB/s = 2.88 ms",
+    "confidence": "verified"
+  }
+]
