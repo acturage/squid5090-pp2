@@ -12,8 +12,8 @@ item marked `done` carries its commit. Items marked with a branch are owned by t
 | OPT-005 | P0 | a2-geometry | `cuda/kernels_gemv.cu:855` | LM_HEAD_BLOCKS=680 is a 4x170 grid and the stride of the argmax scratch | done a25b240 (merged 457d7e9) - runtime 288 |
 | OPT-006 | P0 | a2-geometry | `cuda/kernels_dspark.cu:638` | MARKOV_BLOCKS=340 is a 2x170 grid coupled to four scratch planes and the stage-2 bound | done a25b240 (merged 457d7e9) - runtime 216 |
 | OPT-007 | P0 | a2-geometry | `cuda/cuda_abi.cu:455` | Zero device queries at the audited baseline; 0 of 137 launch sites consult any device property | feat/geometry-runtime |
-| OPT-008 | P0 | a3-prefill | `src/pp2_engine.zig:517` | PP2 prefill runs the per-8 exact path; the in-tree batched prefill is unreachable | feat/prefill-boundary |
-| OPT-009 | P0 | a3-prefill | `src/engine.zig:2139` | ~460 host-side kernel launches per 8-token chunk (57 per token) | feat/prefill-boundary |
+| OPT-008 | P0 | a3-prefill | `src/pp2_engine.zig:517` | PP2 prefill runs the per-8 exact path; the in-tree batched prefill is unreachable | **P0 - top priority, see docs/PREFILL-FINDING.md** |
+| OPT-009 | P0 | a3-prefill | `src/engine.zig:2139` | ~460 host-side kernel launches per 8-token chunk (57 per token) | **P0 - top priority, see docs/PREFILL-FINDING.md** |
 | OPT-010 | P0 | a3-prefill | `cuda/kernels_prefill.cu:828` | Global-layer dynamic short-conv is an 8-CTA kernel serial over B | feat/prefill-boundary |
 | OPT-011 | P0 | a3-prefill | `cuda/kernels_inkling.cu:505` | Local-layer static K/V short-conv is a 4-CTA kernel serial over B, run twice per 256-token slice | feat/prefill-boundary |
 | OPT-012 | P0 | a3-prefill | `cuda/kernels_prefill.cu:1339` | p_kv_ring_commit_kernel is absent from PP2 (confirmed) - blocks 2D-tiling the prep-store | feat/prefill-boundary |

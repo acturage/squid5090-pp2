@@ -32,6 +32,14 @@ full-history bundle. Work happens here; `~/Projects/squid5090-pp2-reverse` stays
 - Target hardware: iron, 2× RTX 5060 Ti 16 GB, 36 SMs each, 32 MB L2 each, CUDA 13.4,
   driver 615.78.08, 88 threads, 187 GB RAM. Bench box 128 has an RTX 3060 and no nvcc.
 
+## Priority override (2026-11-27) — batched prefill first
+
+Batched prefill correctness is **P0 and ahead of MTP**. Measured 12.5x (4,096 tokens: 338 -> 4,127
+tok/s) but wrong above 752 prompt tokens; details, evidence and the full acceptance bar are in
+`docs/PREFILL-FINDING.md`. Order: (1) fix the batched->exact handoff, (2) parity through 4,096,
+(3) real 64K fill, (4) extend longctx to PP2, (5) 256K/512K/1M fills, (6) only then make it the
+default. MTP restoration and decode fusion resume afterwards.
+
 ## Backlog (execute in order; one change per commit, each with an acceptance test)
 
 **P0 — instrument first**
