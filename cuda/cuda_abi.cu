@@ -759,16 +759,16 @@ void squid_launch_route_topk(
 }
 
 void squid_launch_moe_gate_up_h(
-    const CExpertBank* w13, const void* x_h, const int32_t* route_ids, void* out_act_h, int32_t B, void* stream) {
+    const CExpertBank* w13, const void* x_h, const int32_t* route_ids, const void* groups, void* out_act_h, int32_t B, void* stream) {
     launch_moe_gate_up_h(to_eb(*w13), static_cast<const __half*>(x_h), route_ids,
-                         static_cast<__half*>(out_act_h), B, static_cast<cudaStream_t>(stream));
+                         static_cast<const ExpertGroups*>(groups), static_cast<__half*>(out_act_h), B, static_cast<cudaStream_t>(stream));
 }
 
 void squid_launch_moe_down_h(
     const CExpertBank* w2, const void* act_h, const int32_t* route_ids, const float* route_w,
-    float* out_down, int32_t B, void* stream) {
+    const void* groups, float* out_down, int32_t B, void* stream) {
     launch_moe_down_h(to_eb(*w2), static_cast<const __half*>(act_h), route_ids, route_w,
-                      out_down, B, static_cast<cudaStream_t>(stream), true);
+                      static_cast<const ExpertGroups*>(groups), out_down, B, static_cast<cudaStream_t>(stream), true);
 }
 
 void squid_launch_mega_mlp_post_res(
