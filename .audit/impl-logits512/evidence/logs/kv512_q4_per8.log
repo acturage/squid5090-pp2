@@ -1,0 +1,12 @@
+[weights] Loaded mode=nvfp4 in 1.70s | VRAM=6.60 GiB (1 arena, 634 tensors) | owner=GPU0 (layers 0-11) | MTP=off | Ablation=off
+[engine] Initialized max_ctx=8192 | kv=q4 | runtime VRAM=0.94 GiB (1 arena, 316 slices) | graphs=on
+[weights] Embed table pinned in zero-copy host RAM (saved 0.86 GiB VRAM)
+[weights] Loaded mode=nvfp4 in 2.95s | VRAM=6.82 GiB (1 arena, 351 tensors) | owner=GPU1 (layers 12-23) | MTP=off | Ablation=off
+[engine] Initialized max_ctx=8192 | kv=q4 | runtime VRAM=0.80 GiB (1 arena, 164 slices) | graphs=on
+cublasCreate dev=0 handle=0x7a1cbe0
+cublasCreate dev=1 handle=0xd6b4770
+[pp2] devices=0,1 layout=6:12:6-reverse ctx=8192 kv=q4 mtp=off graphs=on
+[state] logits dev=1 stage=3 visit=0 batch=8 rows=8 pos=504 h=fdb0b6c47a216cf6 r=668679189e8a325 b=a971c9681b3c2325 a=668679189e8a325 m=668679189e8a325 ar=1a2728bcfaf2325 mr=1a2728bcfaf2325 kr=eb05052ea5b62325 vr=eb05052ea5b62325 s=14.947766 13.373427 14.179371 rs=0.000000 bs=0.000000 as=0.000000 ms=0.000000
+[state] wrote 1 records to /home/iron/scratch/logits512/work/kv512_q4_per8.bin
+[gen] prompt=512 gen=1 prefill=1497.08ms decode=0.00ms speed=0.00 tok/s | mtp=0 acc=0.0% dl=1.00 lookup=0/0
+TOKENS: 196997

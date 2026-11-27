@@ -1,0 +1,8 @@
+[weights] Embed table pinned in zero-copy host RAM (saved 0.86 GiB VRAM)
+[weights] Loaded mode=nvfp4 in 5.60s | VRAM=13.42 GiB (1 arena, 934 tensors) | owner=full | MTP=off | Ablation=off
+cublasCreate dev=0 handle=0xdf50670
+[engine] Initialized max_ctx=8192 | kv=fp8 | runtime VRAM=1.07 GiB (1 arena, 392 slices) | graphs=on
+[state] logits dev=0 stage=3 visit=0 batch=8 rows=8 pos=0 h=9e6074e3ae09a924 r=668679189e8a325 b=a971c9681b3c2325 a=668679189e8a325 m=668679189e8a325 ar=1a2728bcfaf2325 mr=1a2728bcfaf2325 kr=eb05052ea5b62325 vr=eb05052ea5b62325 s=15.457669 13.743862 16.989998 rs=0.000000 bs=0.000000 as=0.000000 ms=0.000000
+[state] wrote 1 records to /home/iron/scratch/logits512/work/n512_single.bin
+[gen] prompt=512 gen=1 prefill=279.92ms decode=0.00ms speed=0.00 tok/s | mtp=0 acc=0.0% dl=1.00 lookup=0/0
+TOKENS: 68014
