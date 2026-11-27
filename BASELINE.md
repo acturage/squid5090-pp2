@@ -46,6 +46,20 @@ Hardware probe (no VRAM, works while the box is busy):
 
     2026-11-27  [gen] prompt=34 gen=32 prefill=109.67ms decode=274.72ms speed=112.84 tok/s | mtp=0
 
+## Layout comparison, same binary, same prompt (ctx 32768, 256 tokens, 3 runs, greedy)
+
+| layout | median tok/s | min–max | prefill | graphs |
+|---|---:|---|---:|---|
+| `--pp2-layout reverse` (6/12/6) | **113.68** | 113.47–113.69 | 164.28 ms | on |
+| `--pp2-layout 12:12` | **112.36** | 112.11–112.37 | 167.31 ms | **off** |
+
+Two things follow. First, the layouts are within 1.2% of each other at 32k single-stream, so
+12/12 is a usable baseline for anything involving concurrency and costs almost nothing in
+single-stream decode. Second, **12/12 runs with `graphs=off`** — the graph capture path is
+only wired for the 6/12/6 middle loop, so the two rows are not graph-for-graph comparable.
+Any claim that "12/12 is slower" must say it is slower *without graphs* until a 12/12 capture
+path exists.
+
 Context: PP2-1M.md / SOURCE-INFO record 114.66 (baseline) / 113.36 (eager PP2) / 113.58
 (graph PP2) tok/s for 512 generated tokens at 32k. A 32-token run carries more prefill
 overhead per token, so 112.84 is consistent with no regression.
