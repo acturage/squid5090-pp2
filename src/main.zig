@@ -267,6 +267,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return 1;
         }
         if (mtp > 0) {
+            // MTP is still not a usable PP2 mode: the drafter can now be fed
+            // (taps + cross-device commit) but PP2 has no verify path, no
+            // per-width segment graphs and no rejection sampler, so switching
+            // it on would change nothing but cost. See
+            // .audit/impl-mtp/SUMMARY.md for the remaining steps.
             tiger.print_stdout("[pp2] MTP disabled for the correctness prototype (requested {d})\n", .{mtp});
             mtp = 0;
         }
@@ -282,7 +287,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var pp2_engine: pp2_engine_mod.PP2Engine = .{};
 
     if (pp2_enabled) {
-        if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host, use_graphs)) return 1;
+        if (!pp2_engine.init(model_directory, quant_mode, ctx, kv_format, embed_on_host, use_graphs, if (mtp > 0) mtp else 0)) return 1;
         pp2_engine.sample_params = .{
             .temperature = temperature,
             .top_p = top_p,

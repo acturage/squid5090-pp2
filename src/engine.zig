@@ -2160,17 +2160,34 @@ pub const Engine = struct {
     }
 
     fn record_target_forward(self: *Engine, batch_size: i32, commit_dspark: bool, compute_lm_head: bool) void {
-        _ = self.record_segment(batch_size, 0, constants.visit_count, commit_dspark, compute_lm_head);
+        _ = self.record_segment(batch_size, 0, constants.visit_count, commit_dspark, commit_dspark, compute_lm_head);
     }
 
+    /// `capture_taps` and `commit_dspark` are separate because a pipelined
+    /// forward spans several PP2 segments: the segments that own the tapped
+    /// visits (5, 23, 41) must write their tap, but only the segment that owns
+    /// the final post (tap 3, and the drafter's device) may run dspark_commit.
     pub fn record_segment(
         self: *Engine,
         batch_size: i32,
         segment_begin: u32,
         segment_end: u32,
-        commit_dspark: bool,
+        capture_taps_in: bool,
+        commit_dspark_in: bool,
         compute_lm_head: bool,
     ) bool {
+        // MTP is armed from several places (CLI width, PP2 segment replay,
+        // drafter graph capture). None of them may hand the drafter kernels a
+        // null f_ring / ctx KV: check once here, loudly, and stay off.
+        const drafter_ok: bool = self.drafter_ready();
+        if ((capture_taps_in or commit_dspark_in) and !drafter_ok) {
+            tiger.print_stderr(
+                "[mtp] error: drafter not loaded on GPU{d} (load_mtp=false); ignoring MTP for this forward\n",
+                .{self.device_id},
+            );
+        }
+        const capture_taps: bool = capture_taps_in and drafter_ok;
+        const commit_dspark: bool = commit_dspark_in and drafter_ok;
         tiger.assert(batch_size >= 1 and batch_size <= constants.mtp_block_size_max);
         tiger.assert(segment_begin < segment_end and segment_end <= constants.visit_count);
 
@@ -2233,7 +2250,13 @@ pub const Engine = struct {
             }
             const use_prior: bool = v.is_loop and has_prior;
 
-            if (commit_dspark) {
+            // Tap 0 (visit 5, physical layer 5 on GPU1), tap 1 (visit 23),
+            // tap 2 (visit 41, physically layer 17 on GPU0). Each is the
+            // hidden ENTERING the visit, written by the entry depth-norm
+            // fusion's pre_tap_out. Gated on capture_taps, not on the commit,
+            // because in PP2 the tapped visits and the commit live in
+            // different segments of the same forward.
+            if (capture_taps) {
                 if (vi == constants.mtp_target_visits[0]) {
                     pre_tap_out = self.taps;
                 } else if (vi == constants.mtp_target_visits[1]) {
@@ -2690,7 +2713,12 @@ pub const Engine = struct {
             self.residual,
             self.hidden,
             null,
-            if (commit_dspark) (self.taps + 3 * b_usize * constants.hidden_dim) else null,
+            // Tap 3 = the post-final_norm activation (the LM-head input), which
+            // is what the drafter mixes as its fourth tap. Session-level HIDDEN,
+            // out of `mtp_target_visits` (visit 48 is out of range), so it is
+            // written by the final post regardless of what the visit schedule
+            // says. Gated on capture_taps, not on the commit.
+            if (capture_taps) (self.taps + 3 * b_usize * constants.hidden_dim) else null,
             null,
             self.blocks,
             block_count,
@@ -2716,7 +2744,34 @@ pub const Engine = struct {
         // Non-LM prefill chunks still execute this final post because it updates
         // visit 47's MLP short-convolution ring for subsequent chunks.
         self.debug_print_final_state(batch_size);
-        if (!compute_lm_head) return true;
+        if (!compute_lm_head) {
+            // The dspark commit does NOT need the LM head: it only consumes the
+            // four taps and *d_pos. Leaving it behind `compute_lm_head` meant a
+            // prompt prefill fed the drafter exactly one ctx row (the final
+            // chunk) while the real history was already in the target KV — the
+            // drafter then attended an almost empty ring on any prompt longer
+            // than one chunk. Commit on every chunk instead, on this device's
+            // own stream (no lm_head to overlap with here).
+            if (commit_dspark) {
+                cuda.squid_launch_dspark_commit(
+                    &w.dspark,
+                    self.taps,
+                    &self.ds_k_cache,
+                    &self.ds_v_cache,
+                    &self.ds_k_scale,
+                    &self.ds_v_scale,
+                    &self.ds_kv_cap,
+                    @backingInt(self.kv_format),
+                    self.ds_f_ring.?,
+                    self.ds_mix,
+                    self.ds_kv,
+                    batch_size,
+                    self.d_pos,
+                    self.stream,
+                );
+            }
+            return true;
+        }
 
         // Overlap dspark_commit on aux_stream concurrently with lm_head_argmax on stream!
         if (compute_lm_head) {
@@ -2756,23 +2811,6 @@ pub const Engine = struct {
             if (commit_dspark) {
                 tiger.assert_cuda(cuda.squid_cuda_stream_wait_event(self.stream, self.join_event));
             }
-        } else if (commit_dspark) {
-            cuda.squid_launch_dspark_commit(
-                &w.dspark,
-                self.taps,
-                &self.ds_k_cache,
-                &self.ds_v_cache,
-                &self.ds_k_scale,
-                &self.ds_v_scale,
-                &self.ds_kv_cap,
-                @backingInt(self.kv_format),
-                self.ds_f_ring.?,
-                self.ds_mix,
-                self.ds_kv,
-                batch_size,
-                self.d_pos,
-                self.stream,
-            );
         }
         return true;
     }
@@ -2789,7 +2827,12 @@ pub const Engine = struct {
     /// Capture a device-local PP2 segment, used for the reverse 6/12/6 middle
     /// block (visits 6..42). The caller must only request this for a segment
     /// wholly owned by this engine and with fixed batch 1 decode shapes.
-    pub fn ensure_segment_graph(self: *Engine, segment_begin: u32, segment_end: u32) void {
+    /// Tap capture is NOT supported here: the tap pointers are baked into the
+    /// graph at capture time, and the middle segment must be re-captured per
+    /// MTP verify width before it can carry them (audit a1-mtp C5). Until then
+    /// an MTP-enabled forward has to use the per-visit path.
+    pub fn ensure_segment_graph(self: *Engine, segment_begin: u32, segment_end: u32, capture_taps: bool) void {
+        tiger.assert(!capture_taps);
         if (!self.use_graphs) return;
         if (self.segment_graph_exec != null) {
             tiger.assert(self.segment_graph_begin == segment_begin and self.segment_graph_end == segment_end);
@@ -2799,7 +2842,7 @@ pub const Engine = struct {
         self.segment_graph_begin = segment_begin;
         self.segment_graph_end = segment_end;
         tiger.assert_cuda(cuda.squid_cuda_graph_begin(self.stream));
-        const ok = self.record_segment(1, segment_begin, segment_end, false, false);
+        const ok = self.record_segment(1, segment_begin, segment_end, false, false, false);
         tiger.assert(ok);
         tiger.assert_cuda(cuda.squid_cuda_graph_end_instantiate(self.stream, &self.segment_graph_exec));
         tiger.assert(self.segment_graph_exec != null);
