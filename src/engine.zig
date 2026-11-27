@@ -24,12 +24,21 @@ pub const GenerateStats = struct {
     cached_tokens: u32 = 0,
     generated_tokens: u32 = 0,
     prefill_ms: f64 = 0.0,
+    /// prefill_ms plus the cost of the first decode step. `prefill_ms` already
+    /// yields generated token 1, so this is the latency until the first token
+    /// produced by the decode loop; it is reported next to prefill_ms rather
+    /// than replacing it, and existing fields keep their meaning.
+    ttft_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     spec_steps: u32 = 0,
     lookup_steps: u32 = 0,
     total_drafts: u32 = 0,
     total_accepted: u32 = 0,
     last_token_id: i32 = -1,
+    /// Set when the request was rejected in full: `prompt_tokens >= ctx`, so
+    /// prefill cannot fit and no token can be generated. Callers must treat
+    /// this as a failure; the rest of the struct stays zeroed.
+    prompt_exceeds_context: bool = false,
 };
 
 /// Zero-malloc O(1) n-gram prompt-lookup drafter (inspired by Atomic Engine's hybrid lookup + DSpark fallback).
@@ -155,6 +164,9 @@ pub const Engine = struct {
     owner_device: ?u32 = null,
 
     arena: vram_arena.VRAMArena = .{},
+    /// Exact bytes of KV cache carved from `arena` at init (every visit this
+    /// device owns plus any DSpark layer). Reported in PP2's VRAM accounting.
+    kv_bytes: u64 = 0,
     stream: ?*anyopaque = null,
     aux_stream: ?*anyopaque = null,
     fork_event: ?*anyopaque = null,
@@ -430,6 +442,7 @@ pub const Engine = struct {
             const vfmt: constants.KVFormat = if (is_glob) kv_format else .bf16;
             self.kv_cap[vi] = @intCast(cap);
             self.alloc_kv_pair(cap, vfmt, &self.k_cache[vi], &self.v_cache[vi], &self.k_scale[vi], &self.v_scale[vi]);
+            self.kv_bytes += constants.kv_cache_pair_vram_bytes(cap, vfmt);
             self.k_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.v_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.attn_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
@@ -449,6 +462,7 @@ pub const Engine = struct {
                 const lfmt: constants.KVFormat = if (is_loc) .bf16 else kv_format;
                 self.ds_kv_cap[ml] = @intCast(cap);
                 self.alloc_kv_pair(cap, lfmt, &self.ds_k_cache[ml], &self.ds_v_cache[ml], &self.ds_k_scale[ml], &self.ds_v_scale[ml]);
+                self.kv_bytes += constants.kv_cache_pair_vram_bytes(cap, lfmt);
             }
             self.ds_f_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
         }
@@ -635,6 +649,19 @@ pub const Engine = struct {
             tiger.assert_cuda(cuda.squid_cuda_memset_async(@ptrCast(fr), 0, constants.sconv_ring_slots * constants.hidden_dim * 4, self.stream));
         }
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+    }
+
+    /// Cold context for a fresh measurement: KV rings and positions zeroed and any
+    /// prefix-cache session/checkpoints dropped, without touching weights, streams
+    /// or captured graphs.
+    pub fn reset_context(self: *Engine) void {
+        self.reset();
+        if (self.prefix_cache.enabled) {
+            self.prefix_cache.session_len = 0;
+            self.prefix_cache.session_use_mtp = false;
+            self.prefix_cache.gpu_live_at_pos = -1;
+            for (&self.prefix_cache.checkpoints) |*ckpt| ckpt.valid = false;
+        }
     }
 
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
@@ -949,7 +976,14 @@ pub const Engine = struct {
         tiger.assert(self.weights != null);
         var stats: GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
-        if (prompt.len >= self.context_tokens_max) return stats;
+        if (prompt.len >= self.context_tokens_max) {
+            tiger.print_stderr(
+                "[engine] ERROR prompt_tokens={d} >= ctx={d}: prefill cannot fit, no token can be generated. Raise --ctx or shorten the prompt.\n",
+                .{ prompt.len, self.context_tokens_max },
+            );
+            stats.prompt_exceeds_context = true;
+            return stats;
+        }
 
         var max_new_tokens: u32 = max_new_tokens_in;
         const room: u32 = self.context_tokens_max - @as(u32, @intCast(prompt.len));
@@ -1106,6 +1140,7 @@ pub const Engine = struct {
             }
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
+        stats.ttft_ms = stats.prefill_ms;
 
         if (out_tokens.len > 0) out_tokens[0] = first_tok;
         stats.generated_tokens = 1;
@@ -1132,6 +1167,7 @@ pub const Engine = struct {
         // --- DECODE ---
         var prev_fed_tok: i32 = first_tok;
         const decode_start_ns: u64 = tiger.clock_monotonic_ns();
+        var first_step_ns: u64 = 0;
         if (!use_mtp) {
             while (stats.generated_tokens < max_new_tokens) {
                 if (self.use_graphs) {
@@ -1142,6 +1178,7 @@ pub const Engine = struct {
                 }
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_next_tokens), @sizeOf(i32), self.stream));
                 tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.session_len < self.context_tokens_max) {
                     self.prefix_cache.session_tokens[self.prefix_cache.session_len] = prev_fed_tok;
@@ -1204,6 +1241,7 @@ pub const Engine = struct {
                 tiger.assert(chosen_w_i32 == 2 or chosen_w_i32 == 4 or chosen_w_i32 == 8);
                 tiger.assert(n_acc_i32 >= 1 and n_acc_i32 <= chosen_w_i32);
                 const n_acc: u32 = @intCast(n_acc_i32);
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0) {
                     var ci: u32 = 0;
@@ -1298,6 +1336,7 @@ pub const Engine = struct {
                 const n_acc_i32: i32 = self.h_num_accepted.?.*;
                 tiger.assert(n_acc_i32 >= 1 and n_acc_i32 <= batch);
                 const n_acc: u32 = @intCast(n_acc_i32);
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 // The n_acc tokens that were actually fed into the KV cache are [prev_fed_tok, h_accepted[0..n_acc-1]]!
                 if (self.prefix_cache.enabled and shield_tokens == 0) {
@@ -1337,6 +1376,10 @@ pub const Engine = struct {
             }
         }
         stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
+        // TTFT = prefill + the first decode step (see GenerateStats.ttft_ms).
+        if (first_step_ns != 0) {
+            stats.ttft_ms += @as(f64, @floatFromInt(first_step_ns - decode_start_ns)) / 1_000_000.0;
+        }
 
         if (self.prefix_cache.enabled and shield_tokens == 0) {
             self.prefix_cache.gpu_live_at_pos = self.current_position;

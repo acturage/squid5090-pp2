@@ -25,6 +25,7 @@
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
+const kld = @import("kld.zig");
 const pp2 = @import("pp2.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const std = @import("std");
@@ -168,7 +169,41 @@ pub const PP2Engine = struct {
                 if (use_graphs) "on" else "off",
             },
         );
+        self.logVramAccounting();
         return true;
+    }
+
+    /// One line of PP2's own VRAM accounting, per device, in MiB so it compares
+    /// directly with `nvidia-smi --query-gpu=memory.used`. Each arena is a single
+    /// cudaMalloc; `resident` is weights + runtime arena (which contains the KV
+    /// cache), and it excludes the CUDA context, cuBLAS handles and any transient
+    /// workspace, so a 1M process may show more than this in nvidia-smi.
+    fn logVramAccounting(self: *PP2Engine) void {
+        const mib: u64 = 1024 * 1024;
+        var line_buf: [512]u8 = undefined;
+        var w = tiger.ByteWriter.init(&line_buf);
+        var device: u32 = 0;
+        while (device < pp2.device_count) : (device += 1) {
+            const weights_bytes = self.weights[device].arena.capacity_bytes;
+            const runtime_bytes = self.engines[device].arena.capacity_bytes;
+            const kv_bytes = self.engines[device].kv_bytes;
+            tiger.assert(runtime_bytes >= kv_bytes);
+            w.append_fmt(
+                "{s}gpu{d} weights={d}MiB runtime={d}MiB kv={d}MiB resident={d}MiB",
+                .{
+                    if (device == 0) "" else " | ",
+                    device,
+                    weights_bytes / mib,
+                    runtime_bytes / mib,
+                    kv_bytes / mib,
+                    (weights_bytes + runtime_bytes) / mib,
+                },
+            );
+        }
+        tiger.print_stdout(
+            "[pp2-vram] {s} (estimate: excludes CUDA context, cuBLAS, workspace)\n",
+            .{w.slice()},
+        );
     }
 
     fn verify_weight_scales(self: *PP2Engine) void {
@@ -495,7 +530,16 @@ pub const PP2Engine = struct {
         var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         tiger.assert(self.initialized);
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
-        if (prompt.len >= self.context_tokens_max) return stats;
+        if (prompt.len >= self.context_tokens_max) {
+            // Not an empty success: a 1M-token run against a smaller --ctx used
+            // to return zeroed stats and exit 0, which reads as a pass.
+            tiger.print_stderr(
+                "[pp2] ERROR prompt_tokens={d} >= ctx={d}: prefill cannot fit in the KV ring, no token can be generated. Raise --ctx or shorten the prompt.\n",
+                .{ prompt.len, self.context_tokens_max },
+            );
+            stats.prompt_exceeds_context = true;
+            return stats;
+        }
 
         var max_new_tokens: u32 = max_new_tokens_in;
         const room: u32 = self.context_tokens_max - @as(u32, @intCast(prompt.len));
@@ -600,6 +644,7 @@ pub const PP2Engine = struct {
             self.prefix_session_len = prompt_len;
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
+        stats.ttft_ms = stats.prefill_ms;
 
         if (out_tokens.len > 0) out_tokens[0] = first_tok;
         stats.generated_tokens = 1;
@@ -611,6 +656,7 @@ pub const PP2Engine = struct {
         if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) return stats;
 
         const decode_start_ns: u64 = tiger.clock_monotonic_ns();
+        var first_step_ns: u64 = 0;
         var fed_tok: i32 = first_tok;
         while (stats.generated_tokens < max_new_tokens) {
             self.prepare_inputs(fed_tok, current_position);
@@ -624,6 +670,7 @@ pub const PP2Engine = struct {
                 self.engines[1].stream,
             ));
             tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+            if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
             fed_tok = next_tok;
             current_position += 1;
@@ -637,7 +684,93 @@ pub const PP2Engine = struct {
             if (next_tok == constants.eos_token_id) break;
         }
         stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
+        // TTFT = prefill + the first decode step. When no decode step ran (EOS on
+        // token 1, or max_tokens == 1) the first token's prefill is the whole cost.
+        if (first_step_ns != 0) {
+            stats.ttft_ms += @as(f64, @floatFromInt(first_step_ns - decode_start_ns)) / 1_000_000.0;
+        }
         return stats;
+    }
+
+    /// Teacher-force `tokens` and record the top-k next-token distribution at
+    /// `steps` consecutive positions. Every fed token comes from `tokens`, so two
+    /// layouts score exactly the same sequence: no sampling, nothing to align.
+    ///
+    /// The LM-head kernel only materialises the full logits vector when
+    /// inv_temp > 0 (`write_logits` in cuda/kernels_gemv.cu), so this uploads an
+    /// effectively-greedy sampler config of its own. The sampled token is never
+    /// used here; the config exists only to turn the logits write back on.
+    pub fn capture_kld(
+        self: *PP2Engine,
+        tokens: []const i32,
+        steps: u32,
+        topk: u32,
+        dst: []kld.Step,
+        logits_host: []f32,
+    ) usize {
+        tiger.assert(self.initialized);
+        tiger.assert(steps > 0 and steps <= kld.steps_max);
+        tiger.assert(dst.len >= steps);
+        tiger.assert(tokens.len >= steps + 1);
+        tiger.assert(topk >= 1 and topk <= kld.topk_max);
+        const vocab: u32 = constants.vocab_unpadded_count;
+        tiger.assert(logits_host.len >= vocab);
+
+        self.reset_context();
+
+        const cfg_h: cuda.CSampleConfig = .{
+            .inv_temp = 10_000.0,
+            .top_p = 1.0,
+            .top_k = 0,
+            .pad = 0,
+            .seed = 1,
+        };
+        tiger.assert_cuda(cuda.squid_cuda_set_device(1));
+        tiger.assert_cuda(cuda.squid_cuda_memcpy_h2d_async(
+            @ptrCast(self.engines[1].d_sample_cfg),
+            @ptrCast(&cfg_h),
+            @sizeOf(cuda.CSampleConfig),
+            self.engines[1].stream,
+        ));
+        tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+
+        // Prefill everything before the window we score. The last prefill chunk
+        // computes the LM head for its own rows (discarded) so the KV/ring state
+        // matches what a normal generate would have at this position.
+        const prefill_len: u32 = @intCast(tokens.len - steps);
+        var pi: u32 = 0;
+        while (pi < prefill_len) {
+            const batch: u32 = @min(prefill_len - pi, constants.mtp_block_size_max);
+            self.prepare_batch_inputs(tokens[pi .. pi + batch], @intCast(pi));
+            self.run_forward(@intCast(batch), true);
+            pi += batch;
+        }
+
+        var k: u32 = 0;
+        while (k < steps) : (k += 1) {
+            const position: u32 = prefill_len + k;
+            self.prepare_inputs(tokens[position], @intCast(position));
+            self.run_forward(1, true);
+            tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(
+                @ptrCast(logits_host.ptr),
+                @ptrCast(self.engines[1].lm_logits),
+                @as(usize, vocab) * @sizeOf(f32),
+                self.engines[1].stream,
+            ));
+            tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+            kld.computeStep(logits_host[0..vocab], k, position, topk, &dst[k]);
+        }
+        return steps;
+    }
+
+    /// Cold context for a fresh measurement: both devices' KV rings and positions
+    /// are zeroed and the prefix-cache session is dropped. Weights, streams and
+    /// captured graphs are untouched, so this is cheap enough to call in `bench`.
+    pub fn reset_context(self: *PP2Engine) void {
+        tiger.assert(self.initialized);
+        self.engines[0].reset();
+        self.engines[1].reset();
+        self.invalidate_prefix_cache();
     }
 
     fn prepare_inputs(self: *PP2Engine, token: i32, position: i32) void {
