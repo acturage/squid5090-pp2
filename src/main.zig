@@ -161,7 +161,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         tiger.assert_cuda(cuda.squid_cuda_device_count(&device_count));
         tiger.print_stdout("[gpuid] visible_devices={d}\n", .{device_count});
         var dev: i32 = 0;
-        while (dev < device_count) : (dev += 1) engine_mod.Engine.logGpuProfile(@intCast(dev));
+        while (dev < device_count) : (dev += 1) engine_mod.Engine.logGpuProfileFor(@intCast(dev));
         return 0;
     }
 
