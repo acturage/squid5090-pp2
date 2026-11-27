@@ -3,6 +3,28 @@
 
 const constants = @import("constants.zig");
 
+/// Device properties from cudaGetDeviceProperties. Every launch geometry must be selected
+/// from these numbers, never from a hardcoded SM count (RTX 5090 = 170 SMs, RTX 5060 Ti = 36).
+pub const CGpuProps = extern struct {
+    device: i32 = 0,
+    cc_major: i32 = 0,
+    cc_minor: i32 = 0,
+    sm_count: i32 = 0,
+    max_threads_per_sm: i32 = 0,
+    regs_per_sm: i32 = 0,
+    smem_per_sm: i32 = 0,
+    smem_per_block_optin: i32 = 0,
+    l2_bytes: i32 = 0,
+    mem_bus_width: i32 = 0,
+    mem_clock_khz: i32 = 0,
+    clock_khz: i32 = 0,
+    concurrent_kernels: i32 = 0,
+    async_engine_count: i32 = 0,
+    total_global_mem: i64 = 0,
+    shared_mem_per_block: i64 = 0,
+    name: [64]u8 = [_]u8{0} ** 64,
+};
+
 pub const CSampleConfig = extern struct {
     inv_temp: f32 = 0.0,
     top_p: f32 = 0.95,
@@ -91,6 +113,7 @@ pub extern "c" fn squid_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyop
 pub extern "c" fn squid_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_device_sync() i32;
 pub extern "c" fn squid_cuda_set_device(device: i32) i32;
+pub extern "c" fn squid_cuda_gpu_props(device: i32, out: *CGpuProps) i32;
 pub extern "c" fn squid_cuda_device_can_access_peer(out: *i32, device: i32, peer: i32) i32;
 pub extern "c" fn squid_cuda_device_enable_peer_access(device: i32, peer: i32) i32;
 pub extern "c" fn squid_cuda_memcpy_peer_async(

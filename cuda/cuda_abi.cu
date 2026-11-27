@@ -423,6 +423,59 @@ int32_t squid_cuda_memset_async(void* dst, int32_t value, size_t bytes, void* st
 }
 int32_t squid_cuda_device_sync() { return (int32_t)cudaDeviceSynchronize(); }
 int32_t squid_cuda_set_device(int32_t device) { return (int32_t)cudaSetDevice(device); }
+
+// Hardware discovery. Launch geometry must be chosen from these numbers at runtime: the same
+// sm_120a binary runs on a 170-SM RTX 5090 and a 36-SM RTX 5060 Ti.
+struct CGpuProps {
+    int32_t device;
+    int32_t cc_major;
+    int32_t cc_minor;
+    int32_t sm_count;
+    int32_t max_threads_per_sm;
+    int32_t regs_per_sm;
+    int32_t smem_per_sm;
+    int32_t smem_per_block_optin;
+    int32_t l2_bytes;
+    int32_t mem_bus_width;
+    int32_t mem_clock_khz;
+    int32_t clock_khz;
+    int32_t concurrent_kernels;
+    int32_t async_engine_count;
+    int64_t total_global_mem;
+    int64_t shared_mem_per_block;
+    char name[64];
+};
+
+int32_t squid_cuda_gpu_props(int32_t device, struct CGpuProps* out) {
+    if (out == nullptr) return (int32_t)cudaErrorInvalidValue;
+    cudaDeviceProp p{};
+    cudaError_t e = cudaGetDeviceProperties(&p, static_cast<int>(device));
+    if (e != cudaSuccess) return (int32_t)e;
+    out->device = device;
+    out->cc_major = p.major;
+    out->cc_minor = p.minor;
+    out->sm_count = p.multiProcessorCount;
+    out->max_threads_per_sm = p.maxThreadsPerMultiProcessor;
+    out->regs_per_sm = p.regsPerMultiprocessor;
+    out->smem_per_sm = (int32_t)p.sharedMemPerMultiprocessor;
+    out->smem_per_block_optin = (int32_t)p.sharedMemPerBlockOptin;
+    out->shared_mem_per_block = (int64_t)p.sharedMemPerBlock;
+    out->l2_bytes = (int32_t)p.l2CacheSize;
+    out->mem_bus_width = p.memoryBusWidth;
+    out->mem_clock_khz = p.memoryClockRate;
+    out->clock_khz = p.clockRate;
+    out->concurrent_kernels = p.concurrentKernels;
+    out->async_engine_count = p.asyncEngineCount;
+    out->total_global_mem = (int64_t)p.totalGlobalMem;
+    int32_t i = 0;
+    while (i < 63 && p.name[i] != '\0') {
+        out->name[i] = p.name[i];
+        ++i;
+    }
+    out->name[i] = '\0';
+    return 0;
+}
+
 int32_t squid_cuda_device_can_access_peer(int32_t* out, int32_t device, int32_t peer) {
     int can = 0;
     cudaError_t e = cudaDeviceCanAccessPeer(&can, device, peer);

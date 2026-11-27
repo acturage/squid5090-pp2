@@ -296,6 +296,37 @@ pub const Engine = struct {
     p_ctrl_f: [*]f32 = undefined,
     p_ctrl_g: [*]f32 = undefined,
 
+    /// Log the queried device properties. Every launch-geometry decision downstream must come
+    /// from these numbers; nothing in this engine may assume a 170-SM 5090.
+    fn logGpuProfile(device_id: u32) void {
+        var p: cuda.CGpuProps = .{};
+        tiger.assert_cuda(cuda.squid_cuda_gpu_props(@intCast(device_id), &p));
+        const name = std.mem.sliceTo(&p.name, 0);
+        const mib: f64 = 1024.0 * 1024.0;
+        const gib: f64 = mib * 1024.0;
+        // Nominal DRAM bandwidth: DDR-style double data rate over the bus width.
+        const bw_gbs = @as(f64, @floatFromInt(p.mem_clock_khz)) * 1000.0 * 2.0 *
+            (@as(f64, @floatFromInt(p.mem_bus_width)) / 8.0) / 1e9;
+        tiger.print_stdout(
+            "[gpu] dev={d} {s} cc={d}.{d} sms={d} l2={d:.1}MiB regs/sm={d} smem/sm={d:.0}KiB smem/block_optin={d:.0}KiB max_thr/sm={d} bus={d}bit bw={d:.0}GB/s vram={d:.1}GiB\n",
+            .{
+                device_id,
+                name,
+                p.cc_major,
+                p.cc_minor,
+                p.sm_count,
+                @as(f64, @floatFromInt(p.l2_bytes)) / mib,
+                p.regs_per_sm,
+                @as(f64, @floatFromInt(p.smem_per_sm)) / 1024.0,
+                @as(f64, @floatFromInt(p.smem_per_block_optin)) / 1024.0,
+                p.max_threads_per_sm,
+                p.mem_bus_width,
+                bw_gbs,
+                @as(f64, @floatFromInt(p.total_global_mem)) / gib,
+            },
+        );
+    }
+
     pub fn init(
         self: *Engine,
         weights: *const weights_mod.ModelWeights,
@@ -327,6 +358,7 @@ pub const Engine = struct {
         self.schedule = constants.build_visit_schedule();
 
         tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device_id)));
+        logGpuProfile(device_id);
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.aux_stream));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.fork_event, 1));
