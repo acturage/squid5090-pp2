@@ -7,8 +7,20 @@
 // Every visit's KV cache and short-convolution rings stay on the device that
 // executes that visit. Only small recurrent activation state crosses PCIe at
 // the ownership transitions. In the reverse layout the whole 36-visit repeated
-// block is GPU0-local and can be replayed as one CUDA graph. MTP is
-// intentionally disabled in this prototype.
+// block is GPU0-local and can be replayed as one CUDA graph.
+//
+// MTP (DSpark drafter): the machinery is present and correct-by-construction,
+// but the CLI still forces --mtp 0 (main.zig) because the verify path, the
+// per-width segment graphs and the rejection sampler are not ported yet. The
+// drafter, when enabled, lives entirely on GPU1 (embed / unembed / final_norm
+// are GPU1-only, and tap 0 + tap 3 are produced there).
+//
+// Verify width is FIXED per engine build (PP2Engine.num_drafts) and selected on
+// the host by choosing which pre-captured graph pair to launch. Do not port the
+// single-GPU adaptive {2,4,8} cudaGraphCondTypeSwitch here: it lives inside one
+// device's graph, while in PP2 the width re-shapes GPU0's 36-visit segment on a
+// different device. Running always-B=8 and discarding rows would instead waste
+// 4 of 8 rows on the device that already owns 36 of the 48 visits.
 
 const constants = @import("constants.zig");
 const cuda = @import("cuda.zig");
