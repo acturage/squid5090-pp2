@@ -426,8 +426,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const dl: f64 = if (st.spec_steps > 0) (dec_toks / @as(f64, @floatFromInt(st.spec_steps))) else 1.0;
 
         tiger.print_stdout(
-            "[gen] prompt={d} gen={d} prefill={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s | mtp={d} acc={d:.1}% dl={d:.2} lookup={d}/{d}\n",
-            .{ st.prompt_tokens, st.generated_tokens, st.prefill_ms, st.decode_ms, tps, mtp, acc_pct, dl, st.lookup_steps, st.spec_steps },
+            "[gen] prompt={d} gen={d} prefill={d:.2}ms ttft={d:.2}ms decode={d:.2}ms speed={d:.2} tok/s | mtp={d} acc={d:.1}% dl={d:.2} lookup={d}/{d}\n",
+            .{ st.prompt_tokens, st.generated_tokens, st.prefill_ms, st.ttft_ms, st.decode_ms, tps, mtp, acc_pct, dl, st.lookup_steps, st.spec_steps },
         );
         print_token_csv("TOKENS:", out_tokens_buf[0..st.generated_tokens]);
         if (need_tokenizer) print_decoded(&tokenizer, out_tokens_buf[0..st.generated_tokens]);

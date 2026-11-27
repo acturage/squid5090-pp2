@@ -555,6 +555,7 @@ pub const PP2Engine = struct {
             self.prefix_session_len = prompt_len;
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
+        stats.ttft_ms = stats.prefill_ms;
 
         if (out_tokens.len > 0) out_tokens[0] = first_tok;
         stats.generated_tokens = 1;
@@ -566,6 +567,7 @@ pub const PP2Engine = struct {
         if (first_tok == constants.eos_token_id or stats.generated_tokens >= max_new_tokens) return stats;
 
         const decode_start_ns: u64 = tiger.clock_monotonic_ns();
+        var first_step_ns: u64 = 0;
         var fed_tok: i32 = first_tok;
         while (stats.generated_tokens < max_new_tokens) {
             self.prepare_inputs(fed_tok, current_position);
@@ -579,6 +581,7 @@ pub const PP2Engine = struct {
                 self.engines[1].stream,
             ));
             tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.engines[1].stream));
+            if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
             fed_tok = next_tok;
             current_position += 1;
@@ -592,6 +595,11 @@ pub const PP2Engine = struct {
             if (next_tok == constants.eos_token_id) break;
         }
         stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
+        // TTFT = prefill + the first decode step. When no decode step ran (EOS on
+        // token 1, or max_tokens == 1) the first token's prefill is the whole cost.
+        if (first_step_ns != 0) {
+            stats.ttft_ms += @as(f64, @floatFromInt(first_step_ns - decode_start_ns)) / 1_000_000.0;
+        }
         return stats;
     }
 

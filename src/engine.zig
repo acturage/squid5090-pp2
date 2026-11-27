@@ -24,6 +24,11 @@ pub const GenerateStats = struct {
     cached_tokens: u32 = 0,
     generated_tokens: u32 = 0,
     prefill_ms: f64 = 0.0,
+    /// prefill_ms plus the cost of the first decode step. `prefill_ms` already
+    /// yields generated token 1, so this is the latency until the first token
+    /// produced by the decode loop; it is reported next to prefill_ms rather
+    /// than replacing it, and existing fields keep their meaning.
+    ttft_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     spec_steps: u32 = 0,
     lookup_steps: u32 = 0,
@@ -1065,6 +1070,7 @@ pub const Engine = struct {
             }
         }
         stats.prefill_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - prefill_start_ns)) / 1_000_000.0;
+        stats.ttft_ms = stats.prefill_ms;
 
         if (out_tokens.len > 0) out_tokens[0] = first_tok;
         stats.generated_tokens = 1;
@@ -1091,6 +1097,7 @@ pub const Engine = struct {
         // --- DECODE ---
         var prev_fed_tok: i32 = first_tok;
         const decode_start_ns: u64 = tiger.clock_monotonic_ns();
+        var first_step_ns: u64 = 0;
         if (!use_mtp) {
             while (stats.generated_tokens < max_new_tokens) {
                 if (self.use_graphs) {
@@ -1101,6 +1108,7 @@ pub const Engine = struct {
                 }
                 tiger.assert_cuda(cuda.squid_cuda_memcpy_d2h_async(@ptrCast(self.h_accepted.?), @ptrCast(self.d_next_tokens), @sizeOf(i32), self.stream));
                 tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0 and self.prefix_cache.session_len < self.context_tokens_max) {
                     self.prefix_cache.session_tokens[self.prefix_cache.session_len] = prev_fed_tok;
@@ -1163,6 +1171,7 @@ pub const Engine = struct {
                 tiger.assert(chosen_w_i32 == 2 or chosen_w_i32 == 4 or chosen_w_i32 == 8);
                 tiger.assert(n_acc_i32 >= 1 and n_acc_i32 <= chosen_w_i32);
                 const n_acc: u32 = @intCast(n_acc_i32);
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 if (self.prefix_cache.enabled and shield_tokens == 0) {
                     var ci: u32 = 0;
@@ -1244,6 +1253,7 @@ pub const Engine = struct {
                 const n_acc_i32: i32 = self.h_num_accepted.?.*;
                 tiger.assert(n_acc_i32 >= 1 and n_acc_i32 <= batch);
                 const n_acc: u32 = @intCast(n_acc_i32);
+                if (first_step_ns == 0) first_step_ns = tiger.clock_monotonic_ns();
 
                 // The n_acc tokens that were actually fed into the KV cache are [prev_fed_tok, h_accepted[0..n_acc-1]]!
                 if (self.prefix_cache.enabled and shield_tokens == 0) {
@@ -1283,6 +1293,10 @@ pub const Engine = struct {
             }
         }
         stats.decode_ms = @as(f64, @floatFromInt(tiger.clock_monotonic_ns() - decode_start_ns)) / 1_000_000.0;
+        // TTFT = prefill + the first decode step (see GenerateStats.ttft_ms).
+        if (first_step_ns != 0) {
+            stats.ttft_ms += @as(f64, @floatFromInt(first_step_ns - decode_start_ns)) / 1_000_000.0;
+        }
 
         if (self.prefix_cache.enabled and shield_tokens == 0) {
             self.prefix_cache.gpu_live_at_pos = self.current_position;
