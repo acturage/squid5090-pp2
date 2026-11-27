@@ -26,8 +26,8 @@ item marked `done` carries its commit. Items marked with a branch are owned by t
 | OPT-019 | P0 | a7-fusion | `src/engine.zig:2425` | Collapse the 3/4-launch decode attention chain into one cluster kernel | (wave 3) |
 | OPT-020 | P0 | a8-bench | `tools/pp2_parity.sh:28` | Parity gate greps a log marker that ad59ef8 deleted, so it always fails before comparing tokens | feat/quality-harness |
 | OPT-021 | P0 | a8-bench | `src/main.zig:517` | PP2 has no KLD/logits quality metric: kld, logits, --prompt-file, --ref and tools/kld_corpus.txt were all drop | feat/quality-harness |
-| OPT-022 | P0 | a8-bench | `src/main.zig:246` | 1M prefill and 1M decode are unmeasured on PP2 because longctx refuses --pp2 and no real filled-context run ex | feat/quality-harness |
-| OPT-023 | P0 | a8-bench | `PP2-1M.md:17` | Published 1M peak VRAM (12.2/12.7 GiB) is the 12/12 number; the reverse layout needs 14,404 MiB | feat/quality-harness |
+| OPT-022 | P0 | a8-bench | `src/main.zig:246` | 1M prefill and 1M decode are unmeasured on PP2 because longctx refuses --pp2 and no real filled-context run ex | done ff3f113 (merged 528ef38) - longctx --pp2 + recall verifier |
+| OPT-023 | P0 | a8-bench | `PP2-1M.md:17` | Published 1M peak VRAM (12.2/12.7 GiB) is the 12/12 number; the reverse layout needs 14,404 MiB | done 21231ba (merged 23f7811) |
 | OPT-024 | P0 | a8-bench | `src/main.zig:258` | MTP is force-disabled under --pp2, so every 'mtp on' comparison row is a request, not a measurement | feat/quality-harness |
 | OPT-025 | P1 | a1-mtp | `src/main.zig:258` | PP2 forces MTP off at CLI parse | feat/mtp-restore |
 | OPT-026 | P1 | a1-mtp | `src/pp2_engine.zig:75` | Drafter weights never loaded in PP2 | feat/mtp-restore |
@@ -60,12 +60,12 @@ item marked `done` carries its commit. Items marked with a branch are owned by t
 | OPT-053 | P1 | a7-fusion | `src/engine.zig:2490` | Fold route_logits into mega_attn_post_mlp_in (48 launches + 221 KB/token) | (wave 3) |
 | OPT-054 | P1 | a7-fusion | `src/engine.zig:2369` | Give K/V their own per-head CTA and fuse the sconv+clip+KV-store in (48 launches + 786 KB/token) | (wave 3) |
 | OPT-055 | P1 | a7-fusion | `cuda/kernels_inkling.cu:2754` | Replace the 3-CTA/1-CTA controller launches with a 16-CTA-per-stream cluster (occupancy, 0 bytes) | (wave 3) |
-| OPT-056 | P1 | a8-bench | `src/main.zig:229` | --tokens-file reads into a fixed 8 MiB buffer and silently truncates longer prompts | feat/quality-harness |
-| OPT-057 | P1 | a8-bench | `src/pp2_engine.zig:444` | A prompt >= ctx returns zeroed stats with exit 0, so a failed 1M run looks like a successful empty one | feat/quality-harness |
-| OPT-058 | P1 | a8-bench | `src/engine.zig:22` | No TTFT field anywhere: prefill_ms is the only first-token timing and decode_ms excludes token 1 | feat/quality-harness |
-| OPT-059 | P1 | a8-bench | `src/main.zig:383` | bench warmup double-prefills and only the last run's prefill is printed | feat/quality-harness |
+| OPT-056 | P1 | a8-bench | `src/main.zig:229` | --tokens-file reads into a fixed 8 MiB buffer and silently truncates longer prompts | done 7480887 (merged 23f7811) |
+| OPT-057 | P1 | a8-bench | `src/pp2_engine.zig:444` | A prompt >= ctx returns zeroed stats with exit 0, so a failed 1M run looks like a successful empty one | done b82b1f6 (merged 23f7811) |
+| OPT-058 | P1 | a8-bench | `src/engine.zig:22` | No TTFT field anywhere: prefill_ms is the only first-token timing and decode_ms excludes token 1 | done 0cb9c40 (merged 23f7811) |
+| OPT-059 | P1 | a8-bench | `src/main.zig:383` | bench warmup double-prefills and only the last run's prefill is printed | done 2d9cd76 (merged 23f7811) |
 | OPT-060 | P1 | a8-bench | `BASELINE.md:63` | No machine-readable results and no provenance: BASELINE.md cites a SOURCE-INFO file that does not exist | feat/quality-harness |
-| OPT-061 | P1 | a8-bench | `src/pp2_engine.zig:123` | PP2 prints no VRAM accounting of its own, so every memory claim is external and un-repeatable | feat/quality-harness |
+| OPT-061 | P1 | a8-bench | `src/pp2_engine.zig:123` | PP2 prints no VRAM accounting of its own, so every memory claim is external and un-repeatable | done e21d347 (merged 23f7811) |
 | OPT-062 | P1 | a8-bench | `/proc/driver/nvidia/params:17` | ncu is installed but admin-only (RmProfilingAdminOnly=1) and nsys is absent, so the profiling recipe cannot ru | feat/quality-harness |
 | OPT-063 | P2 | a1-mtp | `src/main.zig:312` | PP2 server advertises default_mtp=0 | feat/mtp-restore |
 | OPT-064 | P2 | a1-mtp | `cuda/kernels_dspark.cu:638` | Markov head is a full-vocab 340-block fold; upstream uses radix top-K 1024 | feat/mtp-restore |
