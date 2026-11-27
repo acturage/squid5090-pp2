@@ -658,6 +658,10 @@ global_attn_bulk_splitk_kernel(
     int kv_cap,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ split_buf) {
+    // PDL: this kernel is launched with programmatic stream serialization, so it may start
+    // before the sconv prep kernel that writes qrgs and this token's KV slot has finished.
+    // Wait before touching either of them (qrgs is read by run_tc_bulk_splitk below).
+    pdl_wait();
     int pos0 = *d_pos;
     int tail_start = pos0 - REL_EXTENT + 1;
     if (tail_start <= 0) return;
@@ -694,6 +698,9 @@ local_tail_attn_tc_kernel(
     int window,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ split_buf) {
+    // PDL: launched with programmatic stream serialization -> may start before the prep
+    // kernel finished writing qrgs and the KV ring slot this CTA is about to read.
+    pdl_wait();
     constexpr int Q_CNT = GQA_RATIO * B_CONST;
     constexpr int NM = (Q_CNT > 16) ? 2 : 1;
     constexpr int THREADS = (NM == 2) ? 256 : 128;
