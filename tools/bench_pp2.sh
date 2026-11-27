@@ -329,7 +329,15 @@ run_case() {
   fi
 
   local tl; tl=$(tokens_line "$logf")
-  if [ -n "$tl" ]; then R_SHA=$(printf '%s' "$tl" | sha1sum | cut -d' ' -f1); fi
+  if [ -n "$tl" ]; then
+    R_SHA=$(printf '%s' "$tl" | sha1sum | cut -d' ' -f1)
+  else
+    # A run that produced no TOKENS line must never look like a pass. Comparing two empty
+    # outputs for equality is how "65536 ok" was reported while both sides had failed.
+    R_STATUS="fail"
+    R_PARITY="na"
+    R_NOTE="${R_NOTE:+$R_NOTE; }no TOKENS line - run produced nothing"
+  fi
 
   local ref="$REFS/$(ref_key "$cls" "${P_LAYOUT:-$layout}")"
   if [ -f "$ref" ] && [ -n "$tl" ]; then
