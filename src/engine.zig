@@ -287,11 +287,6 @@ pub const Engine = struct {
     p_sorted_w: [*]f32 = undefined,
     p_moe_act_h: *anyopaque = undefined,
     p_moe_slot_out: [*]f32 = undefined,
-    // PP2 batched-prefill boundary: the next segment must consume the previous
-    // segment's MLP convolution ring even though that visit belongs to the
-    // other GPU. Allocated only for owner-filtered engines.
-    p_boundary_ring: ?[*]f32 = null,
-    p_boundary_mlp_sconv_w: ?*anyopaque = null,
     p_taps: [*]f32 = undefined,
     p_w_f16: *anyopaque = undefined,
     p_ctrl_msg: [*]f32 = undefined,
@@ -496,10 +491,6 @@ pub const Engine = struct {
         self.p_sorted_w = self.arena.alloc_many(f32, pb * constants.top_k_experts);
         self.p_moe_act_h = self.arena.alloc_raw(pb * constants.top_k_experts * constants.intermediate_dim * 2);
         self.p_moe_slot_out = self.arena.alloc_many(f32, pb * constants.top_k_experts * constants.hidden_dim);
-        if (owner_device != null) {
-            self.p_boundary_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
-            self.p_boundary_mlp_sconv_w = self.arena.alloc_raw(constants.conv_tap_count * constants.hidden_dim * 2);
-        }
         self.p_taps = self.arena.alloc_many(f32, 4 * pb * constants.hidden_dim);
         self.p_w_f16 = self.arena.alloc_raw(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2);
         self.p_ctrl_msg = self.arena.alloc_many(f32, pb * constants.hidden_dim);
@@ -1387,7 +1378,22 @@ pub const Engine = struct {
 
         var block_count: i32 = if (segment_begin == 0) 0 else pp2.segment_initial_block_count(segment_begin);
         var has_prior: bool = pp2.segment_initial_has_prior(segment_begin);
-        var prev_mlp_pending: bool = segment_begin != 0;
+        // The pending MLP post of the visit before `segment_begin` is closed on
+        // the device that OWNS that visit (see the segment-end epilogue below),
+        // so a segment never opens with cross-device post state.
+        var prev_mlp_pending: bool = false;
+
+        // A segment that starts at the loop entry receives the already-closed
+        // post: `p_hidden` carries the visit (begin-1) residual accumulation.
+        // The single-GPU path captures exactly that value into `prelude` inside
+        // the fused post kernel; reproduce it here as a device-local copy, the
+        // same way the per-8 path does at a partition entry (`record_segment`).
+        if (segment_begin != 0) {
+            const first_v = self.schedule[segment_begin];
+            if (first_v.is_loop and first_v.physical_layer == constants.loop_start_layer and first_v.pass_index == 0) {
+                tiger.assert_cuda(cuda.squid_cuda_memcpy_d2d_async(@ptrCast(self.p_prelude), @ptrCast(self.p_hidden), b_usize * constants.hidden_dim * 4, self.stream));
+            }
+        }
 
         const prof_on: bool = (tiger.getenv("SQUID_PROF_PREFILL") != null and start_i == 0 and segment_begin == 0);
         var t_pre: u64 = 0;
@@ -1410,7 +1416,10 @@ pub const Engine = struct {
             var capture_prelude: bool = false;
             if (v.is_loop and l == constants.loop_start_layer) {
                 if (v.pass_index == 0) {
-                    capture_prelude = true;
+                    // Only the fused post kernel writes `prelude`; when the post
+                    // was closed on the other device the segment entry already
+                    // made the copy.
+                    capture_prelude = prev_mlp_pending;
                 } else {
                     cuda.squid_launch_extract_block(self.p_blocks, 4, 2, self.p_saved, b_i32, self.stream);
                     cuda.squid_launch_rmsnorm(self.p_hidden, null, self.p_prior_last, b_i32, constants.hidden_dim, constants.hidden_dim, constants.rms_eps, self.stream);
@@ -1429,19 +1438,11 @@ pub const Engine = struct {
             if (prev_mlp_pending) {
                 const prev_lw: *const weights_mod.LayerWeights = &w.layers[self.schedule[vi - 1].physical_layer];
                 const abl = ablation_slice(w, true, vi - 1);
-                const prev_ring: [*]f32 = if (vi == segment_begin and segment_begin != 0)
-                    self.p_boundary_ring.?
-                else
-                    self.mlp_ring[vi - 1];
-                const prev_sconv_w: *const anyopaque = if (vi == segment_begin and segment_begin != 0)
-                    self.p_boundary_mlp_sconv_w.?
-                else
-                    prev_lw.mlp_sconv_w.?;
                 cuda.squid_launch_prefill_sconv_post_res(
                     self.p_moe_slot_out,
                     1,
-                    prev_sconv_w,
-                    prev_ring,
+                    prev_lw.mlp_sconv_w.?,
+                    self.mlp_ring[vi - 1],
                     self.p_residual,
                     self.p_hidden,
                     if (capture_prelude) self.p_prelude else null,
@@ -1831,6 +1832,50 @@ pub const Engine = struct {
                 prev_mlp_pending = false;
             } else {
                 prev_mlp_pending = true;
+            }
+        }
+
+        // Close the pending MLP post on the device that OWNS it, so the next
+        // segment's first visit starts from a plain residual stream: it runs its
+        // own entry depth-norm (the standalone kernel, exactly as every
+        // non-boundary visit in this path does) and needs nothing but
+        // hidden/blocks/residual from the peer. Deferring the post instead would
+        // drag the 8-slot MoE output, the conv ring and the previous layer's
+        // conv weights across the link. `record_segment` closes the same way
+        // through the fused mega kernel (it must, for bit-exact parity at B<=8).
+        if (segment_end < constants.visit_count) {
+            // A segment boundary never lands on an MTP tap target on either
+            // supported layout (targets are visits 5/23/41; boundaries are
+            // 6/42 on reverse 6:12:6 and 12/24/36 on 12:12 after visit 0), so
+            // closing here cannot drop a tap. Cross-device tap carriage is a
+            // separate open gap (A3-11).
+            tiger.assert(!commit_dspark or
+                (segment_end != constants.mtp_target_visits[0] and
+                    segment_end != constants.mtp_target_visits[1] and
+                    segment_end != constants.mtp_target_visits[2]));
+            if (prev_mlp_pending) {
+                const last_vi: u32 = segment_end - 1;
+                const last_lw = &w.layers[self.schedule[last_vi].physical_layer];
+                const last_abl = ablation_slice(w, true, last_vi);
+                cuda.squid_launch_prefill_sconv_post_res(
+                    self.p_moe_slot_out,
+                    1,
+                    last_lw.mlp_sconv_w.?,
+                    self.mlp_ring[last_vi],
+                    self.p_residual,
+                    self.p_hidden,
+                    null,
+                    null,
+                    null,
+                    0,
+                    0,
+                    b_i32,
+                    &self.p_pos_vec[0],
+                    last_abl.r,
+                    last_abl.d,
+                    last_abl.p,
+                    self.stream,
+                );
             }
         }
 
@@ -3012,10 +3057,6 @@ fn compute_runtime_vram_bytes(
     total += 3 * tiger.align_up_u64(pb * constants.top_k_experts * 4, a); // p_sorted_tok, p_sorted_slot, p_sorted_w
     total += tiger.align_up_u64(pb * constants.top_k_experts * constants.intermediate_dim * 2, a); // p_moe_act_h
     total += tiger.align_up_u64(pb * constants.top_k_experts * constants.hidden_dim * 4, a); // p_moe_slot_out
-    if (owner_device != null) {
-        total += tiger.align_up_u64(constants.sconv_ring_slots * constants.hidden_dim * 4, a); // p_boundary_ring
-        total += tiger.align_up_u64(constants.conv_tap_count * constants.hidden_dim * 2, a); // p_boundary_mlp_sconv_w
-    }
     total += tiger.align_up_u64(4 * pb * constants.hidden_dim * 4, a); // p_taps
     total += tiger.align_up_u64(@as(u64, constants.qrgs_out_dim) * constants.hidden_dim * 2, a); // p_w_f16
     total += tiger.align_up_u64(pb * constants.hidden_dim * 4, a); // p_ctrl_msg

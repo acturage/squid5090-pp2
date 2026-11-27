@@ -24,6 +24,13 @@ const pp2_prefill_batch_max: u32 = 2048;
 const prefix_checkpoint_count: usize = prefix_policy.checkpoint_slots;
 const prefix_idle_ns: u64 = prefix_policy.cache_idle_ns;
 
+/// Bytes one batched-prefill segment boundary moves: p_hidden + p_residual
+/// (hidden_dim f32 rows) plus the 4-plane depth-attention block history.
+pub fn prefill_boundary_bytes(batch_size: u32) usize {
+    const batch: usize = batch_size;
+    return 2 * batch * constants.hidden_dim * 4 + batch * 4 * constants.hidden_dim * 4;
+}
+
 const PP2PrefixCheckpoint = struct {
     pos: u32 = 0,
     valid: bool = false,
@@ -754,10 +761,15 @@ pub const PP2Engine = struct {
                     eng,
                     &self.engines[next_range.device],
                     batch_size,
-                    range.end - 1,
                     ri,
                 );
             }
+        }
+
+        if (tiger.getenv("SQUID_PP2_XFER_LOG") != null) {
+            const per_boundary = prefill_boundary_bytes(batch_size);
+            const boundaries = ranges.len - 1;
+            std.debug.print("[pp2-xfer] chunk={d} boundaries={d} per_boundary={d}B per_chunk={d}B (hidden+blocks+residual)\n", .{ batch_size, boundaries, per_boundary, per_boundary * boundaries });
         }
 
         // Final segment is on GPU1. Gate the next chunk / decode pass until it
@@ -771,17 +783,12 @@ pub const PP2Engine = struct {
         src: *engine_mod.Engine,
         dst: *engine_mod.Engine,
         batch_size: u32,
-        last_visit: u32,
         transition_index: usize,
     ) void {
         tiger.assert(transition_index < self.transition_count);
-        tiger.assert(dst.p_boundary_ring != null);
         const batch: usize = @intCast(batch_size);
         const state_bytes: usize = batch * constants.hidden_dim * 4;
         const block_bytes: usize = batch * 4 * constants.hidden_dim * 4;
-        const moe_slot_bytes: usize = batch * constants.top_k_experts * constants.hidden_dim * 4;
-        const ring_bytes: usize = constants.sconv_ring_slots * constants.hidden_dim * 4;
-        const sconv_w_bytes: usize = constants.conv_tap_count * constants.hidden_dim * 2;
 
         const event: ?*anyopaque = self.transition_events[transition_index];
         tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(src.device_id)));
@@ -789,21 +796,19 @@ pub const PP2Engine = struct {
         const src_device: i32 = @intCast(src.device_id);
         const stream = src.stream;
 
+        // The source closed the pending MLP post at its segment end, so the
+        // consumer only needs the recurrent prefill state that its own entry
+        // depth-norm and attention post read: the residual stream (`p_hidden`
+        // already carries the closed post) and the depth-attention block
+        // history. `p_residual` is the addend of the next visit's attention
+        // post. Nothing else is device-crossing:
+        //   * p_moe_slot_out  - consumed by the post, which no longer runs here
+        //   * p_saved / p_prior_last - derived on-device at the loop re-entry
+        //     (visit 18: extract_block(p_blocks) + rmsnorm(p_hidden))
+        //   * conv rings / mlp_sconv_w - per-visit, always on the owning device
         self.peer_copy(dst.p_hidden, src.p_hidden, state_bytes, dst_device, src_device, stream);
-        self.peer_copy(dst.p_blocks, src.p_blocks, block_bytes, dst_device, src_device, stream);
         self.peer_copy(dst.p_residual, src.p_residual, state_bytes, dst_device, src_device, stream);
-        self.peer_copy(dst.p_moe_slot_out, src.p_moe_slot_out, moe_slot_bytes, dst_device, src_device, stream);
-        self.peer_copy(dst.p_saved, src.p_saved, state_bytes, dst_device, src_device, stream);
-        self.peer_copy(dst.p_prior_last, src.p_prior_last, state_bytes, dst_device, src_device, stream);
-        self.peer_copy(dst.p_boundary_ring.?, src.mlp_ring[last_visit], ring_bytes, dst_device, src_device, stream);
-        self.peer_copy(
-            dst.p_boundary_mlp_sconv_w.?,
-            self.weights[src.device_id].layers[last_visit].mlp_sconv_w.?,
-            sconv_w_bytes,
-            dst_device,
-            src_device,
-            stream,
-        );
+        self.peer_copy(dst.p_blocks, src.p_blocks, block_bytes, dst_device, src_device, stream);
 
         tiger.assert_cuda(cuda.squid_cuda_event_record(event, stream));
         tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(dst.device_id)));
