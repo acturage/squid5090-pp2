@@ -926,7 +926,25 @@ pub const Engine = struct {
 
         const w = self.weights.?;
         const num_drafts: u32 = if (num_drafts_in > constants.mtp_draft_count_max) constants.mtp_draft_count_max else num_drafts_in;
-        const use_mtp: bool = (num_drafts > 0 and w.dspark.loaded != 0);
+        // MTP is only usable when the drafter is fully resident. A model loaded
+        // with load_mtp=false has dspark.loaded == 0 and no ds_f_ring, and the
+        // draft/commit kernels dereference both, so demanding a draft width
+        // there must degrade to a plain decode with a clear message instead of
+        // force-unwrapping the optional further down (audit a1-mtp Q2 trap).
+        var use_mtp: bool = (num_drafts > 0 and w.dspark.loaded != 0);
+        if (num_drafts > 0 and !use_mtp) {
+            tiger.print_stderr(
+                "[mtp] error: --mtp {d} requested, but this model was loaded without the DSpark drafter (load_mtp=false); decoding without speculation\n",
+                .{num_drafts},
+            );
+        }
+        if (use_mtp and !self.drafter_ready()) {
+            tiger.print_stderr(
+                "[mtp] error: DSpark weights are loaded but the MTP buffers are missing on GPU{d}; decoding without speculation\n",
+                .{self.device_id},
+            );
+            use_mtp = false;
+        }
         const prompt_len: u32 = @intCast(prompt.len);
 
         // Upload per-request sampling config to device (zero CUDA graph rebuild!).
@@ -1195,7 +1213,18 @@ pub const Engine = struct {
             }
         } else {
             const batch: i32 = @intCast(num_drafts + 1);
+            // Checked, not `.?`: `use_mtp` already required drafter_ready(), so
+            // this cannot fire — but if a future caller arms the spec path by
+            // another route, stop MTP instead of panicking on a null optional.
+            const f_ring_draft: ?[*]f32 = if (self.ds_f_ring) |fr| fr else blk: {
+                tiger.print_stderr(
+                    "[mtp] error: DSpark f_ring is not allocated on GPU{d}; stopping speculative decode\n",
+                    .{self.device_id},
+                );
+                break :blk null;
+            };
             while (stats.generated_tokens < max_new_tokens) {
+                const f_ring = f_ring_draft orelse break;
                 if (self.use_graphs) {
                     tiger.assert_cuda(cuda.squid_cuda_graph_launch(self.spec_graph_exec[num_drafts].?, self.stream));
                 } else {
@@ -1215,7 +1244,7 @@ pub const Engine = struct {
                         &self.ds_kv_cap,
                         @backingInt(self.kv_format),
                         self.split_buf,
-                        self.ds_f_ring.?,
+                        f_ring,
                         self.ds_ws,
                         self.d_drafts,
                         null,
@@ -2112,6 +2141,22 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_stream_sync(self.stream));
         const hash: u64 = tiger.hash_bytes_u64(@as([*]const u8, @ptrCast(host.ptr))[0 .. count * @sizeOf(f32)]);
         tiger.print_stdout("[dbg-final] gpu={d} pos={d} batch={d} hash={d}\n", .{ self.device_id, pos, batch_size, hash });
+    }
+
+    /// True only when the DSpark drafter is fully resident on this device:
+    /// weights loaded, f_ring allocated, and every ctx KV cache carved. The
+    /// commit/draft kernels write through all of these, so arming MTP without
+    /// them is a null write, not a slow path. Callers must gate on this rather
+    /// than force-unwrapping `ds_f_ring`.
+    pub fn drafter_ready(self: *const Engine) bool {
+        if (self.weights == null) return false;
+        if (self.weights.?.dspark.loaded == 0) return false;
+        if (self.ds_f_ring == null) return false;
+        var ml: usize = 0;
+        while (ml < constants.mtp_layer_count) : (ml += 1) {
+            if (self.ds_k_cache[ml] == null or self.ds_v_cache[ml] == null) return false;
+        }
+        return true;
     }
 
     fn record_target_forward(self: *Engine, batch_size: i32, commit_dspark: bool, compute_lm_head: bool) void {
