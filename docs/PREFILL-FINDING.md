@@ -40,9 +40,17 @@ is not the prompt length but the length of the batched chunk:
 | 2048 | 2040 | 248 | MISMATCH |
 | 4096 | 2048 then 2040 | 0 then 248 | MISMATCH |
 
-**Rule: fails iff chunk >= 256 and chunk % 256 == 248** — one or more full 256-token tiles plus a
-248-token remainder. A 248-token remainder with no full tile is correct, which is why every small
-prompt passed and why the bug looked like a threshold.
+**Rule, against the per-8 reference: fails iff `chunk > 512` and `chunk % 256 == 248`.**
+
+Why the threshold is 512 and not 256: `dispatch_wgemm_tm` selects the tile-M template by batch size
+(`kernels_prefill.cu:1485-1501`), `TM=32` for `B <= 512` and `TM=128` for `B > 512`. Chunk 504 uses
+TM=32 and passes; 760 / 1016 / 2040 use TM=128 and fail. So the defect lives in the **TM=128 tile
+path** at a 248-token remainder, not in the batched chunking as such.
+
+**Separate second bug, not to be conflated:** at n=512 the *per-8* PP2 path also diverges from
+single-GPU (196997,825 vs 68014,146043), while at 768 and 1024 per-8 matches single-GPU. That is
+PP2-specific and length-specific - it is not the tile bug, and comparing batched directly to
+single-GPU mixes the two. Always compare batched against per-8; use single-GPU as a third opinion.
 
 248 = 31 x 8, so the shape is a tail that consumes full 8-token slots and leaves the last slot of a
 32-slot group unwritten, or a mask/loop bound derived from `chunk % 256` with an off-by-one. Suspect
