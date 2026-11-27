@@ -742,6 +742,9 @@ int32_t squid_attn_split_k() {
     return (int32_t)choose_kv_split_k(sm_count);
 }
 
+// Blocks per SM the bulk split-K kernel gets (occupancy query); logged for the record.
+int32_t squid_attn_bulk_blocks_per_sm() { return (int32_t)bulk_blocks_per_sm_for_log(); }
+
 // Floats the split_buf arena must reserve for `split_k` (0 signals a bad query).
 int64_t squid_attn_split_buf_floats(int32_t split_k) {
     if (split_k <= 0 || split_k > KV_SPLIT_K_MAX) return 0;

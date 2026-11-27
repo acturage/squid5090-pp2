@@ -102,9 +102,6 @@ struct SampleConfig {
 // (8*64 = 512 CTAs = 3.0 blocks/SM there); on a 36-SM 5060 Ti that is 14.2 CTAs/SM, i.e.
 // several waves of a kernel that only needs one. S is therefore a RUNTIME value chosen
 // from the queried SM count (choose_kv_split_k), and nothing here may assume it.
-// Historical compile-time bulk split count, kept only as the seed value for
-// choose_kv_split_k() until the count is derived from the SM count.
-constexpr int KV_SPLIT_K = 64;
 constexpr int KV_LOCAL_SPLITS = 17; // 17 x 64 = 1088 >= 1024+8 (1 single tile per CTA!)
 // Sanity bound on the runtime choice (asserted at init; not a buffer size).
 constexpr int KV_SPLIT_K_MAX = 128;
@@ -127,6 +124,7 @@ constexpr size_t split_buf_floats_for(int split_k) {
 
 // Implemented in kernels_inkling.cu (needs the bulk kernel's measured blocks/SM).
 int choose_kv_split_k(int sm_count);
+int bulk_blocks_per_sm_for_log(void);
 constexpr int KV_Q4_GROUP = 64;  // 2 groups per 128-dim head
 constexpr int KV_Q4_GROUPS_PER_HEAD = HEAD_DIM / KV_Q4_GROUP; // 2
 constexpr int KV_Q4_SCALES_PER_TOK = NUM_KV_HEADS * KV_Q4_GROUPS_PER_HEAD; // 16

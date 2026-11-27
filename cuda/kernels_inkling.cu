@@ -2846,13 +2846,48 @@ void launch_mega_mlp_post_res(
         abl_r, abl_d, abl_p);
 }
 
-// Split count for the bulk FlashDecoding attention path. The count is a runtime value
-// because the right number depends on the SM count and the kernel's own occupancy, not on
-// the 170-SM card it was tuned for; the buffer is sized from it (split_buf_floats_for).
-int choose_kv_split_k(int sm_count) {
-    (void)sm_count;
-    return KV_SPLIT_K;
+// Blocks per SM the bulk split-K kernel actually gets: 18 KiB of static s_k/s_v per CTA
+// (measured) and 167 registers in the 64-thread (B<=5) variant, so the binding limit is
+// whichever of SMEM/registers binds first -- ask the runtime instead of assuming a
+// 100 KB/SM card (the numbers quoted in this file's comments) or a 5090.
+static int bulk_blocks_per_sm() {
+    static int cached = 0;
+    if (cached > 0) return cached;
+    int n = 0;
+    int bpsm = 0;
+    // Q4 (KV_FMT=2), B=1: the register-heaviest variant (REG:167) and the one the
+    // class-A path uses.
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &n, global_attn_bulk_splitk_kernel<2, 1>, 64, 0) == cudaSuccess && n > 0) {
+        bpsm = n;
+    }
+    if (bpsm <= 0) bpsm = 5; // 100 KB/SM over 18 KiB/CTA, the figure this file assumes
+    cached = bpsm;
+    return bpsm;
 }
+
+// Bulk split count for the FlashDecoding attention path.
+//
+// grid = NUM_KV_HEADS(8) x S CTAs, so sizing S = sm_count * blocks_per_sm / 8 puts exactly
+// ONE occupancy wave on the card: every CTA is resident from the start, all CTAs get the
+// same token range (chunk = ceil(tail/S) rounded up to 32), so there is no second-wave
+// tail and nothing waits to be scheduled. The old value (64) was chosen for a 170-SM 5090
+// where 8*64 = 512 CTAs is 3.0 blocks/SM; on 36 SMs the same 512 CTAs are 14.2 CTAs/SM,
+// i.e. 2-3 waves of a kernel that only needs one. It also triples the merge kernel's work
+// (it walks total_splits slots per (head,row)).
+int choose_kv_split_k(int sm_count) {
+    static int cached = -1;
+    if (cached > 0) return cached;
+    if (sm_count <= 0) sm_count = 1;
+    const int bpsm = bulk_blocks_per_sm();
+    int s = (sm_count * bpsm) / 8;
+    if (s < 8) s = 8;
+    if (s > KV_SPLIT_K_MAX) s = KV_SPLIT_K_MAX;
+    cached = s;
+    return s;
+}
+
+int bulk_blocks_per_sm_for_log() { return bulk_blocks_per_sm(); }
 
 void launch_vec_add(const float* a, const float* b, float* out, int n, cudaStream_t stream) {
     vec_add_kernel<<<(n + 255) / 256, 256, 0, stream>>>(a, b, out, n);

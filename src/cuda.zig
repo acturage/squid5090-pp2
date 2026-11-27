@@ -104,6 +104,7 @@ pub const CDsparkWeights = extern struct {
 /// SM count) and the partial-buffer floats it needs. Both are runtime values.
 pub extern "c" fn squid_attn_split_k() i32;
 pub extern "c" fn squid_attn_split_buf_floats(split_k: i32) i64;
+pub extern "c" fn squid_attn_bulk_blocks_per_sm() i32;
 
 pub extern "c" fn squid_cuda_malloc(ptr: *?*anyopaque, bytes: usize) i32;
 pub extern "c" fn squid_cuda_free(ptr: ?*anyopaque) i32;

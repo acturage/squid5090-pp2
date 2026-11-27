@@ -373,10 +373,11 @@ pub const Engine = struct {
         // The invariant that used to be frozen at compile time (a 2.05 M-float cap that
         // silently limited the total split count to 82) is now checked once, here.
         tiger.assert(split_floats == @as(u64, @intCast(cuda.squid_attn_split_buf_floats(self.kv_split_k))));
-        tiger.print_stdout("[attn] split_k={d} total_splits={d} bulk_ctas={d} split_buf={d:.2}MiB\n", .{
+        tiger.print_stdout("[attn] split_k={d} total_splits={d} bulk_ctas={d} blocks_per_sm={d} split_buf={d:.2}MiB\n", .{
             self.kv_split_k,
             split_total,
             self.kv_split_k * 8,
+            cuda.squid_attn_bulk_blocks_per_sm(),
             @as(f64, @floatFromInt(split_floats * 4)) / (1024.0 * 1024.0),
         });
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.stream));
