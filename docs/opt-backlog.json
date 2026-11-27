@@ -1,0 +1,994 @@
+[
+ {
+  "src": "a1-mtp",
+  "title": "PP2 forces MTP off at CLI parse",
+  "file": "src/main.zig",
+  "line": 258,
+  "prio": "P1",
+  "change": "Replace the hard zero with a capability gate: mtp>0 requires dspark.loaded on the drafter owner, else fall back to 0 with a warning"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "PP2 server advertises default_mtp=0",
+  "file": "src/main.zig",
+  "line": 312,
+  "prio": "P2",
+  "change": "After rejection sampling (C7) lands, route .default_mtp from the CLI value; do not enable before C7 or T>0 MTP silently degrades to greedy accept"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Drafter weights never loaded in PP2",
+  "file": "src/pp2_engine.zig",
+  "line": 75,
+  "prio": "P1",
+  "change": "Pass load_mtp = pp2.owns_lm_head(owner) so only GPU1 loads the drafter; assert dspark.loaded==0 on GPU0"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "num_drafts_in silently ignored by PP2Engine",
+  "file": "src/pp2_engine.zig",
+  "line": 440,
+  "prio": "P1",
+  "change": "Thread the width into a PP2 spec loop (C4/C5) and assert 1<=W<=mtp_draft_count_max"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "dspark_commit hardcoded false in PP2 segment replay",
+  "file": "src/pp2_engine.zig",
+  "line": 660,
+  "prio": "P0",
+  "change": "Enable commit_dspark for the last segment (and for prefill chunks, see MTP-06); keep false for middle/segment-0 until C5"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "dspark_commit is gated behind compute_lm_head, so PP2 prefill never populates drafter KV",
+  "file": "src/engine.zig",
+  "line": 2642,
+  "prio": "P0",
+  "change": "Split the flag: commit on every segment that reaches visit 47 regardless of LM head; PP2 prefills in <=8-token chunks so today only the final chunk would ever build drafter history"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "No tap transfer between devices; taps 1/2 live on GPU0, commit needs all 4",
+  "file": "src/pp2_engine.zig",
+  "line": 688,
+  "prio": "P0",
+  "change": "In the 6->42 boundary transition (next_begin == 42) also peer_copy taps[1..2] (contiguous, 2*B*2304*4 B = 36,864 B at B=2, 147,456 B at B=8) GPU0->GPU1 on the source stream"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Tap capture only exists on the commit_dspark path and is per-device interleaved",
+  "file": "src/engine.zig",
+  "line": 2192,
+  "prio": "P1",
+  "change": "Keep the addressing but assert per device which slots must be valid (GPU1: 0,3 / GPU0: 1,2) and zero the foreign slabs so a stale slab can never be mixed"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Drafter ctx ring reads rejected draft tokens as history at long context",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 246,
+  "prio": "P0",
+  "change": "Port upstream: int max_win = max(0, cap - MTP_MAX_DRAFTS); first = (p > max_win) ? (p - max_win) : 0; also 32-align the split chunk"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "No spec/verify graph in PP2; segment graph is B=1 only",
+  "file": "src/engine.zig",
+  "line": 2747,
+  "prio": "P1",
+  "change": "Key segment graphs by (begin,end,batch) and capture GPU0's 36-visit segment with commit_dspark=true for each verify width; keep the B=1 capture untouched"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "d_pos is host-driven in PP2, so each verify step needs an extra H2D on both devices",
+  "file": "src/pp2_engine.zig",
+  "line": 606,
+  "prio": "P1",
+  "change": "Add a PP2Engine.advance_pos(n_acc) that H2D's the post-accept position to both devices once per verify step, and drop the per-token H2D in the spec loop"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Prefix cache appends fed tokens, not accepted tokens",
+  "file": "src/pp2_engine.zig",
+  "line": 553,
+  "prio": "P1",
+  "change": "In the spec loop append only accepted tokens (h_accepted[0..n_acc-1]) and advance stored positions by n_acc; invalidate/rollback checkpoints whose pos falls inside a rejected suffix"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Markov head is a full-vocab 340-block fold; upstream uses radix top-K 1024",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 638,
+  "prio": "P2",
+  "change": "Port upstream dspark_topk_hist_hi/lo/collect/gather + markov_cand1024_logits/pick (origin/main:cuda/kernels_dspark.cu:970-1360) and delete stage1/stage2"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "No dynamic draft shortlist plumbing (set_vocab_size / gather / cap fields)",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 1,
+  "prio": "P2",
+  "change": "Add the three kernels + ABI entry point and extend CDsparkWeights/src/cuda.zig with draft_vocab_cap and a device draft_vocab_size pointer (upstream origin/main:cuda.zig:76-78)"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Draft shortlist is an external file, not embedded",
+  "file": "src/weights.zig",
+  "line": 861,
+  "prio": "P2",
+  "change": "Vendor upstream's src/draft_shortlist.bin (262,144 B) with @embedFile and corpus-rank selection (origin/main:src/weights.zig:975-1024), keeping the external file as an override"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Greedy-only spec_verify; no rejection sampling anywhere in PP2",
+  "file": "src/cuda/kernels_dspark.cu",
+  "line": 820,
+  "prio": "P2",
+  "change": "Port origin/main:cuda/kernels_gemv.cu:2022-2095 (accept + residual resample, inv_draft_vocab) and the q(v)/is_delta outputs of origin/main:cuda/kernels_dspark.cu:1172-1360; keep MTP off for T>0 until "
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Adaptive {2,4,8} CondTypeSwitch is unreachable and structurally wrong for 2 devices",
+  "file": "src/engine.zig",
+  "line": 2885,
+  "prio": "P2",
+  "change": "Do not port the switch. Use a fixed width (start B=4) and select among pre-captured (GPU0 segment, GPU1 tail) graph pairs on the host; if adaptivity is wanted, decide width one step ahead from d_draft"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Shared drafter kernels never got the PDL/float4 rewrite",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 10,
+  "prio": "P2",
+  "change": "Port the 576-thread float4 + PDL versions (origin/main:cuda/kernels_dspark.cu:12-274) and the half out_mix path so launch_dspark_commit can reuse scratch_mix as __half"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Local-layer DSpark attention still scans BF16 SWA inline and merges all 64 splits",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 289,
+  "prio": "P2",
+  "change": "Port dspark_local_attn_bulk_splitk_kernel (8 local splits) + dynamic active_splits merge, deleting the inline scan"
+ },
+ {
+  "src": "a1-mtp",
+  "title": "Drafter KV base logits use a static V and fold_b, blocking dynamic shortlist",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 959,
+  "prio": "P2",
+  "change": "Add the d_active_v device pointer + V_stride and move fold_b to the candidate stage, as upstream does, before MTP-14/MTP-15"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "LM_HEAD_BLOCKS=680 is a 4x170 grid and the stride of the argmax scratch",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 855,
+  "prio": "P0",
+  "change": "Carry as a GpuProfile field: add int blocks to lm_head_stage1_kernel / lm_head_nvfp4_mma_stage1_kernel / lm_head_stage2_argmax_kernel, replace all six LM_HEAD_BLOCKS index/loop uses with blocks, and l"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "MARKOV_BLOCKS=340 is a 2x170 grid coupled to four scratch planes and the stage-2 bound",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 638,
+  "prio": "P0",
+  "change": "GpuProfile field. Add int blocks to markov_fold_argmax_stage1_kernel and markov_fold_argmax_stage2_kernel, replace blk_* plane carve (:892-895) and the i<MARKOV_BLOCKS reduction loop (:756) with block"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "KV_SPLIT_K=64 yields 512 CTAs = 170*3+2, which costs a full wave on a 5090 and is better tuned for a 36-SM par",
+  "file": "cuda/config.hpp",
+  "line": 97,
+  "prio": "P1",
+  "change": "Derive from the profile: kv_split_k = (sm_count * bpsm_splitk) / NUM_KV_HEADS, and drive KV_TOTAL_SPLITS (cuda/config.hpp:99) plus the merge kernel from it. 36-SM target = 18 -> 144 CTAs (4 waves at 1"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "DSPARK_UNEMBED_BLOCKS=680 is a 4x170 grid (grid-stride, safe to change)",
+  "file": "cuda/kernels_dspark.cu",
+  "line": 448,
+  "prio": "P1",
+  "change": "GpuProfile field, launch dim3(gpu.unembed_blocks). Body already strides by gridDim.x (:469) so only the launch changes. 36-SM value = sm_count*4 = 144."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "Zero device queries at the audited baseline; 0 of 137 launch sites consult any device property",
+  "file": "cuda/cuda_abi.cu",
+  "line": 455,
+  "prio": "P0",
+  "change": "Make the existing scaffold load-bearing: extend GpuProfile with cudaOccupancyMaxActiveBlocksPerMultiprocessor results per kernel config, store it on Engine (per device, filled at src/engine.zig:361), "
+ },
+ {
+  "src": "a2-geometry",
+  "title": "mega_* kernels launch one 576-thread CTA at decode batch B=1",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2816,
+  "prio": "P1",
+  "change": "Not an SM-count fix: the grid never grows with SMs. Requires splitting HIDDEN (2304) across CTAs, e.g. dim3(B, HIDDEN/576) with a block-level partial out. Out of scope for a geometry-only change; reco"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "static_assert(SMEM <= 101376) hardcodes the sm_120 opt-in shared-memory limit",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 567,
+  "prio": "P2",
+  "change": "Compare against GpuProfile::smem_per_block_optin (a runtime check at dispatch_wgemm_tm, cuda/kernels_prefill.cu:817-822) so the same source reports a clear error on a part with a smaller opt-in limit "
+ },
+ {
+  "src": "a2-geometry",
+  "title": "No cluster launch support anywhere, and no cluster capability query",
+  "file": "cuda/kernels_common.cuh",
+  "line": 48,
+  "prio": "P2",
+  "change": "Nothing to remove (nothing uses clusters). When the LM-head / markov / dspark cross-CTA reductions are revisited, query cluster_max from the profile first: the 340/680 grids cannot express a >8 cluste"
+ },
+ {
+  "src": "a2-geometry",
+  "title": "ctrl_up_merge grid dim3(36,n_streams)=108 CTAs cannot fill a 170-SM card; the 36 is HIDDEN/64, not an SM count",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2536,
+  "prio": "P2",
+  "change": "Leave the 36 (it is HIDDEN/64 output rows). Fix the comment, which reads as an occupancy claim. Only revisit if the kernel turns out not to be HBM-bound."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "ctrl_down / ctrl_down_nvfp4 grids (16 and 32 per stream) use at most 28% / 56% of a 5090",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2527,
+  "prio": "P2",
+  "change": "Do not make SM-derived; 16/32 come from the projection width. If more parallelism is wanted the fix is a different down-projection tiling, not a grid clamp."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "KV_LOCAL_SPLITS=17 gives 136 CTAs, fewer than the 170 SMs of the card it was tuned on",
+  "file": "cuda/config.hpp",
+  "line": 98,
+  "prio": "P2",
+  "change": "Keep 17 (tile-derived: ceil(1032/64)). Optionally add a second split dimension only if the local tail is measured to matter; on a 36-SM part it is already 4 waves at 94.4%."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "The nine launcher declarations that must carry GpuProfile are all in kernels.hpp",
+  "file": "cuda/kernels.hpp",
+  "line": 44,
+  "prio": "P1",
+  "change": "Add `const GpuProfile& gpu` to these nine declarations plus their definitions in kernels_gemv.cu / kernels_inkling.cu / kernels_dspark.cu. Kernel bodies unchanged: they already stride by gridDim.x."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "p_flash_attn '1 wave' comments are 128-CTA claims, not 170-SM claims",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 1397,
+  "prio": "P3",
+  "change": "If these comments drive tuning decisions they are misleading; either reword as 'B/16 tiles, one per self-attn chunk' or make the grid comment profile-dependent. No code change implied."
+ },
+ {
+  "src": "a2-geometry",
+  "title": "attn_prep_store and the mega sconv/prep kernels cap at 64 CTAs at B=1",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2559,
+  "prio": "P3",
+  "change": "The 64 is a KV/Q chunk count (KV_DIM/16), so leave it; note that at B=1 these are 64-CTA launches = 37.6% of a 5090, which is a decomposition limit rather than a profile limit."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "PP2 prefill runs the per-8 exact path; the in-tree batched prefill is unreachable",
+  "file": "src/pp2_engine.zig",
+  "line": 517,
+  "prio": "P0",
+  "change": "Route every chunk of >=32 tokens through a batched path (per-segment, see A3-08/A3-10) and keep the per-8 path only for the tail; make the batched path the default with SQUID_NO_TC_PREFILL=1 as the ki"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "~460 host-side kernel launches per 8-token chunk (57 per token)",
+  "file": "src/engine.zig",
+  "line": 2139,
+  "prio": "P0",
+  "change": "Amortise the same visit sequence over B=2048 so each launch carries 256x the rows; target ~2.3k launches per 2048-token chunk instead of ~118k."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Global-layer dynamic short-conv is an 8-CTA kernel serial over B",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 828,
+  "prio": "P0",
+  "change": "Port upstream's fused 2D p_global_attn_prep_store_kernel (origin/main:cuda/kernels_prefill.cu:1471) launched as <<<dim3(64,B),128>>> (origin/main:cuda/kernels_prefill.cu:2330-2366) and delete the PP2-"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Local-layer static K/V short-conv is a 4-CTA kernel serial over B, run twice per 256-token slice",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 505,
+  "prio": "P0",
+  "change": "Port upstream's p_local_sconv_prep_store_kernel (origin/main:cuda/kernels_prefill.cu:1385) <<<dim3(64,B),128>>> which fuses both static convs + prep-store into one launch, plus p_kv_ring_commit_kernel"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "p_kv_ring_commit_kernel is absent from PP2 (confirmed) - blocks 2D-tiling the prep-store",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 1339,
+  "prio": "P0",
+  "change": "Add p_kv_ring_commit_kernel (origin/main:cuda/kernels_prefill.cu:1364-1384, <<<dim3(KV_DIM/256,2),256>>>) and make the tiled prep-store ring-read-only."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "p_sconv_post_res_kernel is the scalar variant: 4x threads, 4x memory instructions",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 104,
+  "prio": "P1",
+  "change": "Replace the kernel body with upstream's HIDDEN4=576 / uint4-tap version; keep the launcher signature (identical) and switch the launch to 64 threads."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Every dense prefill GEMM dequantizes the full weight matrix to F16 first; no native FP8 cublasLt path",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 1273,
+  "prio": "P1",
+  "change": "Port upstream's FP8 branch (origin/main:cuda/kernels_prefill.cu:2226-2258) + p_quant_f16_to_e4m3_rowwise_kernel (74), p_scale_y_fp8_kernel (160), cache_fp8_algo_entry (2112) and link cublasLt in build"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "wedit transfers 302 MB per device boundary by deferring the boundary MLP post",
+  "file": "src/pp2_engine.zig",
+  "line": 795,
+  "prio": "P0",
+  "change": "Close the pending MLP post on the source device at segment_end (reuse squid_launch_prefill_sconv_post_res + the entry depth-norm, mirroring mega_mlp_post_next_depth_norm at src/engine.zig:2250) and dr"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "wedit copies p_saved and p_prior_last on every boundary although nothing consumes them in 6/12/6-reverse",
+  "file": "src/pp2_engine.zig",
+  "line": 796,
+  "prio": "P2",
+  "change": "Copy saved/prior_last only when pp2.segment_initial_has_prior(dst_begin) and the destination visit is the loop-start layer; otherwise skip."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Batched chunks have no LM head, so every request pays one 8-token exact chunk",
+  "file": "src/pp2_engine.zig",
+  "line": 526,
+  "prio": "P1",
+  "change": "Compute the last chunk's LM head in the batched path on GPU1 (fuse the argmax over the final row, as upstream does with compute_last_lm per LEARNINGS.md:273) so the tail chunk can be folded into the b"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "wedit hard-codes commit_dspark=false, so MTP taps are never written for batched chunks",
+  "file": "src/pp2_engine.zig",
+  "line": 746,
+  "prio": "P2",
+  "change": "Pass commit_dspark=true for the chunk that ends on a tap visit (5/23/41) once PP2 MTP is restored (OPT-PLAN P1-5), and route the taps through the same per-device copy as the rest of the state."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Chunks are fully serialised across both GPUs and the reverse layout is 3:1 imbalanced",
+  "file": "src/pp2_engine.zig",
+  "line": 733,
+  "prio": "P1",
+  "change": "Double-buffer the activation set and let GPU0 start chunk N+1 once GPU1 has consumed chunk N's GPU1->GPU0 boundary; evaluate split_12_12 for prefill if the thermal budget allows."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "No parity gate for the prefill path, and pp2_parity.sh asserts the wrong layout",
+  "file": "tools/pp2_parity.sh",
+  "line": 28,
+  "prio": "P0",
+  "change": "Add the two-run gate (SQUID_NO_TC_PREFILL=1 vs unset) over the prompt lengths in report.md 5.2(a), assert 'layout=6:12:6-reverse', and keep bit-exact expectations only for --mode exact (the batched pa"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "KLD harness and corpus are absent from PP2",
+  "file": "src/main.zig",
+  "line": 257,
+  "prio": "P1",
+  "change": "Port the logits + kld subcommands and copy tools/kld_corpus.txt; gate FP8 cublasLt and the 2048-wide attention on mean_KLD <= 0.027 and top1 >= 94.7% (nvfp4/q4 reference numbers, LEARNINGS.md:296)."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "Peer-access enable result is discarded, so a host-staged fallback is invisible",
+  "file": "src/pp2_engine.zig",
+  "line": 102,
+  "prio": "P1",
+  "change": "Record and log the return code, log the device's canAccessPeer/pcie link at init, and assert once at startup if P2P is unavailable so the transfer budget in A3-08 is measured against the real path. to"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "prefill_local_attn_sub is 256 vs upstream's 2048, so local attention launches 8x per visit",
+  "file": "src/engine.zig",
+  "line": 122,
+  "prio": "P2",
+  "change": "Raise to 2048 together with upstream's rewritten p_flash_attn_prefill_tc_kernel (2-stage cp.async, reversed causal, unified 32-key softmax; LEARNINGS.md:292) and the ring-commit kernel from A3-05 - th"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "MoE grouped-GEMM grid is a 170-SM pigeonhole bound (256 tiles) reused unchanged on 36 SMs",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 821,
+  "prio": "P2",
+  "change": "Select the tile-M and grid cap from the device profile (sm_count, l2_bytes already plumbed in cuda.CGpuProps, src/cuda.zig:12-17) - e.g. TM=128 only when tokens/expert >= 64, and roll the CTAs at 36*k"
+ },
+ {
+  "src": "a3-prefill",
+  "title": "get_cublas does a cudaStreamQuery plus two fprintf-able status checks on every GEMM",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 40,
+  "prio": "P2",
+  "change": "Keep the per-device handle array (that fix is correct) but drop the per-call query and the pointer-attribute dump, or gate them behind SQUID_DEBUG_CUBLAS."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "The batched path skips debug_print_entry_state, so per-visit states cannot be diffed against the per-8 path",
+  "file": "src/engine.zig",
+  "line": 2271,
+  "prio": "P1",
+  "change": "Call the same helper at the same visit set from prefill_chunk_batched_segment (hashing p_hidden/p_blocks/p_residual/p_attn_in) and make the parity harness compare the two trails."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "launch_prefill_copy_taps is scalar (one element per thread) vs upstream float4",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 1334,
+  "prio": "P2",
+  "change": "Use the float4 form; relevant once MTP taps are live in batched prefill (A3-11)."
+ },
+ {
+  "src": "a3-prefill",
+  "title": "wedit's wgemm still has upstream's uint4 scale read and missing cp.async zero-fill source size",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 521,
+  "prio": "P2",
+  "change": "Take upstream's two hunks verbatim; they are self-contained inside p_wgemm_kernel's device helpers."
+ },
+ {
+  "src": "a4-attention",
+  "title": "KV_SPLIT_K=64 is inherited from the 170-SM RTX 5090 and is unquantised for 36 SMs",
+  "file": "cuda/config.hpp",
+  "line": 97,
+  "prio": "P1",
+  "change": "Measure cudaOccupancyMaxActiveBlocksPerMultiprocessor for global_attn_bulk_splitk_kernel<2,1> (64 thr) and pick S_bulk so 8*S_bulk is a multiple of 36*blocks_per_SM: 58 if 13 blocks/SM (~99% single wa"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Partial buffer hard-caps total split count at 82, blocking any split-K retune",
+  "file": "src/constants.zig",
+  "line": 50,
+  "prio": "P1",
+  "change": "Raise split_buffer_floats to >= 24*8*(KV_SPLIT_K+KV_LOCAL_SPLITS)*130 + slack whenever KV_SPLIT_K changes (e.g. 67+17=84 -> 2,186,880 floats, 8.34 MiB) and add a static_assert in cuda/kernels_common.c"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Prefill attention has no KV split: grid is 8 x ceil(B/Q_TOK) CTAs",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 1390,
+  "prio": "P1",
+  "change": "Add a split over the KV-token axis with a FlashDecoding-style merge (reuse the D1/D3 pattern from decode): grid dim3(8, splits, ceil(B/Q_TOK)) with splits chosen so 8*splits*waves covers 36*blocks_per"
+ },
+ {
+  "src": "a4-attention",
+  "title": "prefill_local_attn_sub = 256 vs upstream 2048 -> 8x more local sub-batch launches",
+  "file": "src/engine.zig",
+  "line": 122,
+  "prio": "P2",
+  "change": "Raise to 2048 (upstream Lever 18 value) once the local prefill kernel's SMEM/ring assumptions are re-checked: local KV cap becomes 1024+2048=3072 slots (5.24 -> 12.6 MB per visit x 40) and the 4-tap c"
+ },
+ {
+  "src": "a4-attention",
+  "title": "No 1-launch cluster/fused decode attention; 3-4 launches per visit, PDL chain broken",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2563,
+  "prio": "P2",
+  "change": "Port upstream attn_cluster_decode_kernel<M,FULL,KV_FMT,CS> (eb89a54) to fuse prep+store+attention+sink+gate into 1 launch/visit. On 36 SMs the win is launch fusion and PDL overlap rather than DSMEM re"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Local KV is hard-wired BF16: 40 of 48 visits can never use FP8/Q4",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 1837,
+  "prio": "P2",
+  "change": "Template the kernel on KV_FMT and route through store_kv_head_128<KV_FMT> (readers already support it: load_kv_8elems_h2x4<KV_FMT> is used by local_tail_attn_tc_kernel for both window>0 and window==0)"
+ },
+ {
+  "src": "a4-attention",
+  "title": "attn_merge_sink_gate_kernel is 24 CTAs (0.67 CTA/SM) and runs 48x per token",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 1004,
+  "prio": "P2",
+  "change": "Fold the merge+sink+gate into the o_proj GEMV prologue (same [B,3072] layout, engine.zig:2412-2414) or collapse all 48 merges into one launch with blockIdx.z over visits. Removes 48 launches/token and"
+ },
+ {
+  "src": "a4-attention",
+  "title": "PDL is inert across the attention chain: bulk/tail kernels are not PDL-launched",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2573,
+  "prio": "P2",
+  "change": "Launch D1/D2 with launch_pdl and call pdl_wait() after the independent prologue (Q/R load, rel_proj staging) so KV loading overlaps the sconv/clip work; keep the trigger point after the KV stores in t"
+ },
+ {
+  "src": "a4-attention",
+  "title": "PP2 lacks --kv-host; the reverse layout puts 6.38 GiB of global KV on the constrained card",
+  "file": "src/main.zig",
+  "line": 206,
+  "prio": "P2",
+  "change": "Port PinnedKVArena + --kv-host from branch kv-host (819b498) and enable it for the reverse layout's GPU0 only (or for all global visits) once host read bandwidth is measured; frees 6.4 GiB on the card"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Runtime modulo in the innermost KV slot calculation",
+  "file": "cuda/kernels_common.cuh",
+  "line": 540,
+  "prio": "P3",
+  "change": "Hoist the wrap out of the inner loop: slot = t0 + t_loc; if (slot >= kv_cap) slot -= kv_cap; (valid because the tile advance is <=64 < kv_cap), matching upstream's 'zero-modulo KV slot indexing'."
+ },
+ {
+  "src": "a4-attention",
+  "title": "No L2 evict_first policy hints on KV/scale loads (CUDA 13.1 note is stale for iron's 13.4)",
+  "file": "cuda/kernels_common.cuh",
+  "line": 16,
+  "prio": "P3",
+  "change": "Adopt origin/main's l2_policy_evict_first() + ld_*_cache_hint variants for the KV and scale loaders, then A/B at 8k/32k/1M. KV is read once per visit per token, so evict_first protects weights/activat"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Stale SPLIT_MD_ELEMS comment says KV_TOTAL_SPLITS=65 while the real value is 81",
+  "file": "cuda/kernels_common.cuh",
+  "line": 308,
+  "prio": "P3",
+  "change": "Update the comment to 81 and replace the literal numbers with static_asserts against config.hpp constants so the buffer size cannot be silently shrunk."
+ },
+ {
+  "src": "a4-attention",
+  "title": "Dead inline attention fallback duplicates the merge math with a different split stride",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 1061,
+  "prio": "P3",
+  "change": "Delete it (and the split_buf==nullptr branch in dispatch_relative_attention_fmt) or convert its indexing to the shared KV_TOTAL_SPLITS stride; keeping a dead code path with divergent indexing is a cor"
+ },
+ {
+  "src": "a4-attention",
+  "title": "PP2 segments run strictly in series, so the two cards' KV bandwidth never adds in parallel",
+  "file": "src/pp2_engine.zig",
+  "line": 641,
+  "prio": "P0",
+  "change": "Before tuning any attention split: overlap the two devices (2-token pipeline: enqueue token n+1's GPU1 prelude while GPU0 finishes token n) or accept that split-K work can only move the third digit. T"
+ },
+ {
+  "src": "a4-attention",
+  "title": "PP2-1M.md documents the 12/12 VRAM budget, not the reverse layout main now defaults to",
+  "file": "PP2-1M.md",
+  "line": 13,
+  "prio": "P2",
+  "change": "Re-state the memory budget for middle12_reverse (6 global visits = 6.38 GiB on GPU0 vs 2 = 2.13 GiB on GPU1 -> ~13.2 / 9.1 GiB) and re-measure the 1M peak on the live service; the reverse layout is th"
+ },
+ {
+  "src": "a4-attention",
+  "title": "PP2 prefill is fed in 8-token chunks through the decode kernels; the batched prefill path (and its attention) ",
+  "file": "src/pp2_engine.zig",
+  "line": 517,
+  "prio": "P0",
+  "change": "Route PP2 prefill through the batched path at 256-512-token chunks (Engine.prefill_chunk_batched already implements it and the per-visit ownership split works for any B), keeping the 8-token chunk onl"
+ },
+ {
+  "src": "a4-attention",
+  "title": "Only GPU0's 36-visit middle segment is CUDA-graph captured; GPU1's two shells relaunch ~120 kernels/token eage",
+  "file": "src/pp2_engine.zig",
+  "line": 653,
+  "prio": "P2",
+  "change": "Capture the two GPU1 shells as graphs too (they are device-local with fixed B=1 shapes, exactly like the middle), or merge them into one graph per stream; removes ~120 eager launches/token on the devi"
+ },
+ {
+  "src": "a5-moe",
+  "title": "No decode-stage profiler: MoE cost per visit is unmeasurable on iron",
+  "file": "src/engine.zig",
+  "line": 1357,
+  "prio": "P0",
+  "change": "Add SQUID_PROF_DECODE around route/up/down inside record_segment (pattern copy of :1357/:1863), printing route_ms, up_ms, down_ms and the per-visit unique-expert count U."
+ },
+ {
+  "src": "a5-moe",
+  "title": "moe_down_tc_kernel is register-limited to 1 CTA/SM, so 144 CTAs = exactly 4 waves on 36 SMs",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 1518,
+  "prio": "P1",
+  "change": "Add __launch_bounds__(576, 2) (or cap registers to <=56) on moe_down_tc_kernel so two CTAs are resident: 144 CTAs -> 2 waves. Keep the fixed k=0..7 accumulation order at :1618-1627 so determinism is p"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Single-wave down kernel: 288 threads, MOE_DOWN_PAR=1, ybuf shrunk below 25 KB",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 1533,
+  "prio": "P2",
+  "change": "Cut ybuf to <=25 KB (16 partials in the style of the up kernel's tile_out[16][9], or 8 slots), drop to 288 threads / 9 warps with MOE_DOWN_PAR=1: 288 thr at <=56 regs gives 4 CTAs/SM => 144 CTAs = 1.0"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Up-projection grid is not compacted: B*TOP_K slot CTAs, 44% launch-and-return at B=8",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 1778,
+  "prio": "P1",
+  "change": "Fold the slot axis into a per-CTA loop: grid (144,1), read the unique-expert list from the device-side ExpertGroups the router already builds, and loop U experts inside the CTA. Same DRAM traffic, 8x "
+ },
+ {
+  "src": "a5-moe",
+  "title": "ExpertGroups is allocated and passed but never populated on the decode path",
+  "file": "src/engine.zig",
+  "line": 2458,
+  "prio": "P1",
+  "change": "Pass self.exp_groups on the decode route call so the deduped, device-side expert list exists, then use it for the compacted up-launch (A5-04) and for a U counter (A5-01). Route_select_and_group_kernel"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Verify batches (B=K+1) are hard-disabled in PP2, so the M=8 MoE shape is never used",
+  "file": "src/pp2_engine.zig",
+  "line": 440,
+  "prio": "P0",
+  "change": "Wire speculative verify across the two stages: carry batch_size and num_drafts through PP2Engine, capture a B_graph for the 6/12/6 middle loop, and enable --mtp for PP2. Precondition: A5-02/A5-04 so t"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Streaming weight loads lost the CUDA 13.4 L2::evict_first policy",
+  "file": "cuda/kernels_common.cuh",
+  "line": 56,
+  "prio": "P2",
+  "change": "Port UP:cuda/kernels_common.cuh:32-46 and :72-127: createpolicy.fractional.L2::evict_first plus L2::cache_hint on the streaming loads. iron runs CUDA 13.4, so the 13.1 ptxas blocker no longer applies."
+ },
+ {
+  "src": "a5-moe",
+  "title": "Router costs two launches per visit; the select kernel runs on one warp",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2652,
+  "prio": "P3",
+  "change": "Fuse selection into the logits kernel epilogue (one launch), or port upstream's single-pass FP16 16-CTA cluster router (UP:cuda/kernels_inkling.cu:2525, dispatch :2986-3011). Saves 48 launches/token o"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Prefill MoE lacks the Blackwell block-scaled MMA path (upstream measured 2.47x)",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 593,
+  "prio": "P2",
+  "change": "Three commits: (a) replace the 8-slot out_slots buffer with L2 atomicAdd + deterministic post-pass; (b) BK=128 with full 64 B sector loads; (c) block-scaled p_wgemm_blkscale_kernel per UP:cuda/kernels"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Prefill MoE grid is 4608 CTAs at 8 warps/SM (1 CTA/SM, 128 waves)",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 821,
+  "prio": "P3",
+  "change": "Re-tile for 36 SMs: either WG_TN=64 with 2 CTAs/SM, or raise TM to 64 and halve the CTA count, so waves drop by ~2x and warp occupancy rises above 8/SM. Measure with SQUID_PROF_PREFILL moe=ms."
+ },
+ {
+  "src": "a5-moe",
+  "title": "Prefill expert dispatch uses atomicAdd cursors: reproducible values, irreproducible row order",
+  "file": "cuda/kernels_prefill.cu",
+  "line": 492,
+  "prio": "P4",
+  "change": "If bitwise-reproducible prefill is wanted, replace cursors with a per-block exclusive scan (deterministic ordering); otherwise document the current property in LEARNINGS so nobody debugs a 'nondetermi"
+ },
+ {
+  "src": "a5-moe",
+  "title": "No thread-block-cluster primitives, so upstream's cluster router/controller cannot be ported as-is",
+  "file": "cuda/kernels_common.cuh",
+  "line": 56,
+  "prio": "P4",
+  "change": "Port UP:cuda/kernels_common.cuh:739-881 (cluster_smem_u32, cluster_remote_u32, cluster_mb_*, cluster_st_async_f4, warp_reduce_scatter, block_sum_bcast, launch_pdl_cluster) as a prerequisite for A5-08'"
+ },
+ {
+  "src": "a5-moe",
+  "title": "MXFP8 expert path (FMT=1) is compiled but unreachable; it is also not the old 8x uint2 variant",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 1364,
+  "prio": "P4",
+  "change": "Either delete the FMT=1 instantiation to cut binary/compile surface, or keep it and add a one-line comment stating it is unreachable under --pp2 and untested since the fork (so a future --mode exact P"
+ },
+ {
+  "src": "a5-moe",
+  "title": "At B=1 the TC MoE wastes 7 of 8 mma n-columns and reads only 20.7 KB per CTA",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 1472,
+  "prio": "P5",
+  "change": "No kernel change on its own; this is the quantitative argument for A5-06 (verify batches). If B>1 stays off the table, the alternative is a B=1-specific up kernel that drops MOE_MAXM to 1 and uses n=8"
+ },
+ {
+  "src": "a5-moe",
+  "title": "Pipeline layout is not an MoE lever: 12/12 vs 6/12/6-reverse differs by 1.2% measured",
+  "file": "src/pp2.zig",
+  "line": 54,
+  "prio": "P5",
+  "change": "Do not rebalance as an MoE fix. Keep 12/12 as a concurrency baseline only (it leaves GPU1 idle less) and revisit after A5-01 makes per-stage time visible; the reverse layout is also an explicit therma"
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Attention split-K pair is not PDL-launched, so attn_merge's PDL attribute is dead",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2573,
+  "prio": "P1",
+  "change": "Add pdl_wait_fenced()/pdl_trigger() to both kernels and switch 2573/2576 to launch_pdl(...). This is a direct port of origin/main:cuda/kernels_inkling.cu:4141/4144, which already does it."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "PDL trigger fires at kernel head, before the kernel reads its input or writes its output (ISA-level race)",
+  "file": "cuda/kernels_gemv.cu",
+  "line": 196,
+  "prio": "P1",
+  "change": "For the producers whose grid is 1-24 CTAs (mega_attn_post_mlp_in 1969, mega_mlp_post_res 2094, route_select_and_group 1333, attn_merge_sink_gate 1013) delete the early pdl_trigger so the default end-o"
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Message controller is the only non-PDL kernel inside the repeated loop, killing 4 boundaries on 24 of 48 visit",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2754,
+  "prio": "P2",
+  "change": "Launch it with launch_pdl and add pdl_wait() before its first read of attn_in/mlp_in plus a trigger at final store (see a6-02 for placement)."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "PP2 graphs only GPU0's middle segment: 36 of 48 visits captured, and only one graph slot exists per device",
+  "file": "src/pp2_engine.zig",
+  "line": 653,
+  "prio": "P2",
+  "change": "Make segment_graph_exec an array of 3 slots keyed by (begin,end) (engine.zig:174-176, 2715-2740) and relax the predicate to any segment wholly owned by the engine with batch_size == 1."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Per-token D2H + full stream sync is a hard pipeline drain; it is why graphs and PDL cannot show a gain",
+  "file": "src/pp2_engine.zig",
+  "line": 566,
+  "prio": "P1",
+  "change": "Pipeline one step: enqueue forward N+1 before reading token N's D2H result (double-buffer d_next_tokens / d_tokens and h_token), or move the sync to a per-N-token cadence when the caller does not need"
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "No profiler on iron: nsys/ncu absent, so the graph no-op cannot be attributed without a CUPTI shim",
+  "file": "cuda/cuda_abi.cu",
+  "line": 470,
+  "prio": "P1",
+  "change": "Either (a) build a host-only LD_PRELOAD shim that accumulates cudaLaunchKernelEx/cudaGraphLaunch/cudaStreamSynchronize time per token (gcc-only, no sm_120a needed), or (b) build a CUPTI activity shim "
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Conditional-node graph support (cudaGraphCondTypeSwitch) is built but unreachable on the PP2 path",
+  "file": "cuda/cuda_abi.cu",
+  "line": 807,
+  "prio": "P3",
+  "change": "Gate the adaptive/spec/draft/verify graph code behind a comptime flag for the PP2 build, or add a PP2 unit test that exercises one conditional switch so the path cannot rot silently."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Boundary peer transfers are negligible (152 KB/token), so 'transfers dominate' is not the reason graphs fail",
+  "file": "src/pp2.zig",
+  "line": 92,
+  "prio": "P3",
+  "change": "Do not optimise this to explain the graph result. If anything, fold the 13 memcpys into one contiguous staging buffer so the two launches become two, saving ~10 peer-copy launches per token."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "Graph capture mode is Global, which forbids any other stream work during capture on the multi-stream PP2 engin",
+  "file": "cuda/cuda_abi.cu",
+  "line": 470,
+  "prio": "P3",
+  "change": "Use cudaStreamCaptureModeThreadLocal for the segment graph (segment graphs are single-threaded, single-stream by construction), or assert the aux/peer streams are idle before capture."
+ },
+ {
+  "src": "a6-pdl-graphs",
+  "title": "PDL launch-latency saving and CUDA-graph launch-latency saving are the same budget; measured +0.19% is the exp",
+  "file": "src/pp2_engine.zig",
+  "line": 653,
+  "prio": "P2",
+  "change": "Do not spend further effort on graph coverage until a6-06 measures host submit time and a6-05 removes the per-token drain; if both confirm, keep graphs as a correctness-preserving option (--no-graph e"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Collapse the 3/4-launch decode attention chain into one cluster kernel",
+  "file": "src/engine.zig",
+  "line": 2425,
+  "prio": "P0",
+  "change": "Replace the whole chain with one thread-block-cluster kernel: grid dim3(16, NUM_KV_HEADS) with cluster dim 16 for global layers and dim3(8, NUM_KV_HEADS)/cluster 8 for local layers; each rank owns a s"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Fold route_logits into mega_attn_post_mlp_in (48 launches + 221 KB/token)",
+  "file": "src/engine.zig",
+  "line": 2490,
+  "prio": "P1",
+  "change": "Compute the 128 router logits inside mega_attn_post_mlp_in_kernel: the kernel already holds the full 2,304-value vector in registers (576 threads x float4, cuda/kernels_inkling.cu:1967) and can give e"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Give K/V their own per-head CTA and fuse the sconv+clip+KV-store in (48 launches + 786 KB/token)",
+  "file": "src/engine.zig",
+  "line": 2369,
+  "prio": "P1",
+  "change": "Split the K and V streams out of qkvrg into the 16 CTAs that already own 'head h of k' and 'head h of v' (blocks 48-63 of the 64-CTA prep kernel, cuda/kernels_inkling.cu:1870-1905): each such CTA comp"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Replace the 3-CTA/1-CTA controller launches with a 16-CTA-per-stream cluster (occupancy, 0 bytes)",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2754,
+  "prio": "P1",
+  "change": "Port the upstream 16-CTA DSMEM cluster controller to NVFP4: CTRL_CL=16 channels/CTA, 144 rows per CTA, dynamic smem 2 x (144 x 144 B) = 41,472 B, weights prefetched with cp.async before pdl_wait, clus"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Capture segments 0-6 and 42-48 in CUDA graphs (138 eager launches/token)",
+  "file": "src/pp2_engine.zig",
+  "line": 653,
+  "prio": "P2",
+  "change": "Extend the capture condition to the two GPU1 ranges (begin==0/end==6 and begin==42/end==48). engine.ensure_segment_graph (src/engine.zig:2747) already only needs a device-local range with fixed B=1 sh"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Stop writing f32 attn_in and f32 mlp_normed on non-prior NVFP4 visits (442 KB/token, free)",
+  "file": "src/engine.zig",
+  "line": 2217,
+  "prio": "P2",
+  "change": "Add an explicit write_f32 flag (or pass a null f32 target) for visits where use_half_dense is true and the visit is not a segment boundary and not visit 47. attn_in[0] must still be written on the las"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "No way to obtain the FP32 pre-norm mix (vLLM parity mode) \u2014 add an explicit store",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 2405,
+  "prio": "P2",
+  "change": "Add a nullable pre_norm_out f32 target to mega_mlp_post_next_depth_norm_kernel and mega_attn_post_mlp_in_kernel and store v (and the attn-side mixed vector) before the norm multiply, gated by an env/f"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "MoE up->down round trip is 1.77 MB/token; fusing it costs 144 CTAs -> 8, do not do it first",
+  "file": "src/engine.zig",
+  "line": 2514,
+  "prio": "P2",
+  "change": "Not recommended as a first move: the down-side reduction is already fused, and closing the up->down hop needs all 1,152 intermediate columns of one expert inside one CTA, i.e. 144 CTAs/slot -> 1 CTA/s"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "attn_gated_h -> w_o boundary needs a 24-CTA cluster; upstream left it unfused",
+  "file": "src/engine.zig",
+  "line": 2444,
+  "prio": "P3",
+  "change": "Low value: w_o's K = 3,072 is the concatenation of the 24 head outputs, so a fused form needs a 24-CTA cluster plus a second reduction over 2,304 rows. Upstream's cluster-attention refactor deliberate"
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Four decode-path kernels are dead code (static_sconv, dynamic_sconv, attn_prep_store, depth_attn)",
+  "file": "cuda/kernels_inkling.cu",
+  "line": 505,
+  "prio": "P3",
+  "change": "Delete the four kernels/launchers (and their kernels.hpp prototypes at :130/:182/:193/:209) so a future reader does not mistake them for the live sconv path. No behaviour change."
+ },
+ {
+  "src": "a7-fusion",
+  "title": "Env-gated debug hashes would break graph capture if ever enabled on the live unit",
+  "file": "src/engine.zig",
+  "line": 2036,
+  "prio": "P3",
+  "change": "Hoist the tiger.getenv check out of the hot path (or assert the env vars are unset when use_graphs), because cudaStreamSynchronize inside a capture is an error: setting SQUID_DEBUG_VISIT_STATE on the "
+ },
+ {
+  "src": "a8-bench",
+  "title": "Parity gate greps a log marker that ad59ef8 deleted, so it always fails before comparing tokens",
+  "file": "tools/pp2_parity.sh",
+  "line": 28,
+  "prio": "P0",
+  "change": "Assert on the line that exists: grep -q '^\\[pp2\\] devices=0,1 layout=' and additionally compare the printed layout against the requested one. Keep the marker check, but make it layout-aware (6:12:6-re"
+ },
+ {
+  "src": "a8-bench",
+  "title": "PP2 has no KLD/logits quality metric: kld, logits, --prompt-file, --ref and tools/kld_corpus.txt were all drop",
+  "file": "src/main.zig",
+  "line": 517,
+  "prio": "P0",
+  "change": "Port the upstream `logits` and `kld` commands (upstream origin/main src/main.zig:328-529) plus tools/kld_corpus.txt, and define the PP2 reference explicitly: exact/bf16 logits from the frozen single-G"
+ },
+ {
+  "src": "a8-bench",
+  "title": "1M prefill and 1M decode are unmeasured on PP2 because longctx refuses --pp2 and no real filled-context run ex",
+  "file": "src/main.zig",
+  "line": 246,
+  "prio": "P0",
+  "change": "Either implement a PP2 position ladder (PP2Engine has no bench_step_at_pos) or make the 1M measurement a first-class generate --tokens-file run. Add a prefill-only mode (--max-tokens 1) to the docs as"
+ },
+ {
+  "src": "a8-bench",
+  "title": "Published 1M peak VRAM (12.2/12.7 GiB) is the 12/12 number; the reverse layout needs 14,404 MiB",
+  "file": "PP2-1M.md",
+  "line": 17,
+  "prio": "P0",
+  "change": "State the layout next to the number. 12.2/12.7 GiB was measured on 12/12 (0897da5); ad59ef8 measured 14,404 MiB on the middle-layer card and 10,453 MiB on the shell card for the reverse layout. Headro"
+ },
+ {
+  "src": "a8-bench",
+  "title": "--tokens-file reads into a fixed 8 MiB buffer and silently truncates longer prompts",
+  "file": "src/main.zig",
+  "line": 229,
+  "prio": "P1",
+  "change": "stat() the file first and fail with a clear error when size >= buffer, or stream/mmap the parse. A 1M-token CSV at ~6 bytes/token is 6.3 MB, i.e. only 1.3x headroom: a slightly different id distributi"
+ },
+ {
+  "src": "a8-bench",
+  "title": "A prompt >= ctx returns zeroed stats with exit 0, so a failed 1M run looks like a successful empty one",
+  "file": "src/pp2_engine.zig",
+  "line": 444,
+  "prio": "P1",
+  "change": "Print '[pp2] prompt_len=N >= ctx=M, nothing generated' to stderr and return a non-zero path (or set a status the CLI checks) so the caller and the harness can distinguish 'no room' from 'generated not"
+ },
+ {
+  "src": "a8-bench",
+  "title": "MTP is force-disabled under --pp2, so every 'mtp on' comparison row is a request, not a measurement",
+  "file": "src/main.zig",
+  "line": 258,
+  "prio": "P0",
+  "change": "Restore DSpark in PP2 (backlog P1 item 5, OPT-PLAN.md:47-49). Until then make the refusal machine-readable (e.g. '[pp2] mtp=unsupported') and have every harness/ledger record mtp_actual separately fro"
+ },
+ {
+  "src": "a8-bench",
+  "title": "No TTFT field anywhere: prefill_ms is the only first-token timing and decode_ms excludes token 1",
+  "file": "src/engine.zig",
+  "line": 22,
+  "prio": "P1",
+  "change": "Add ttft_ms (time from request start to first token available) and print it in the [gen] line and the HTTP timings object. prefill_ms currently spans reset+chunks+final D2H sync (pp2_engine.zig:548) a"
+ },
+ {
+  "src": "a8-bench",
+  "title": "bench warmup double-prefills and only the last run's prefill is printed",
+  "file": "src/main.zig",
+  "line": 383,
+  "prio": "P1",
+  "change": "Add --warmup N (0 allowed) and print prefill for every run. For a prefill-only measurement (max_tokens=1) the warmup silently doubles the work, which is exactly the class C case; until this exists the"
+ },
+ {
+  "src": "a8-bench",
+  "title": "No machine-readable results and no provenance: BASELINE.md cites a SOURCE-INFO file that does not exist",
+  "file": "BASELINE.md",
+  "line": 63,
+  "prio": "P1",
+  "change": "Commit a results file (runs.jsonl as produced by .audit/a8-bench/bench.sh, one row per process run with git_commit/branch/cmd/peak VRAM/parity) and cite it instead of a phantom path. The 114.66/113.36"
+ },
+ {
+  "src": "a8-bench",
+  "title": "PP2 prints no VRAM accounting of its own, so every memory claim is external and un-repeatable",
+  "file": "src/pp2_engine.zig",
+  "line": 123,
+  "prio": "P1",
+  "change": "After init, log per device: weight arena GiB, runtime arena GiB, KV bytes for ctx, and cudaMemGetInfo free/total. That makes VRAM claims reproducible from the log instead of from a commit message or a"
+ },
+ {
+  "src": "a8-bench",
+  "title": "ncu is installed but admin-only (RmProfilingAdminOnly=1) and nsys is absent, so the profiling recipe cannot ru",
+  "file": "/proc/driver/nvidia/params",
+  "line": 17,
+  "prio": "P1",
+  "change": "Decide the policy explicitly: either (a) a maintenance window where a human runs ncu under sudo (as the November audit did \u2014 its ncu-*.csv are root-owned), or (b) set RmProfilingAdminOnly=0 in the nvi"
+ },
+ {
+  "src": "a8-bench",
+  "title": "No needle/recall corpus or expected answers are checked in, so retrieval claims cannot be reproduced",
+  "file": "PLAN.md",
+  "line": 74,
+  "prio": "P2",
+  "change": "Check in a needle corpus with (prompt hash, needle string, position, expected answer) and the harness that scores it. .audit/a8-bench/bench.sh prepare generates a deterministic 1,046,000-token haystac"
+ },
+ {
+  "src": "a8-bench",
+  "title": "Clocks are unlocked and persistence mode is off, so identical commands can differ run to run",
+  "file": "nvidia-smi",
+  "line": 1,
+  "prio": "P2",
+  "change": "Record clocks.sm/temperature/pstate at the start and end of every row (bench.sh writes meta.txt) and, for any A/B that is within ~1-2%, repeat with clocks locked in a maintenance window. Without this,"
+ },
+ {
+  "src": "a8-bench",
+  "title": "The parity oracle is a 16 GiB-incompatible single-GPU binary, so 1M parity has no definition",
+  "file": "tools/pp2_parity.sh",
+  "line": 7,
+  "prio": "P2",
+  "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/iron/"
+ },
+ {
+  "src": "a8-bench",
+  "title": "tok_s excludes the first generated token, so it disagrees with any end-to-end throughput a reader computes",
+  "file": "src/main.zig",
+  "line": 402,
+  "prio": "P2",
+  "change": "Print both numbers: decode tok/s (current definition, comparable to existing ledgers) and end-to-end tok/s = generated_tokens * 1000 / (ttft_ms + decode_ms). At 32k/512 tokens the difference is ~3-4%;"
+ }
+]

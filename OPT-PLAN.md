@@ -74,3 +74,16 @@ full-history bundle. Work happens here; `~/Projects/squid5090-pp2-reverse` stays
 - One optimization per commit. Never combine five changes and report "faster".
 - Every perf number needs: command, ctx, mode, kv, mtp, temp, tokens, tok/s, parity result.
 - Audit output lives in `.audit/<task>/` — nothing else writes there.
+
+## Measurement discipline (learned the hard way, 2026-11-27)
+
+- **A single crash is not evidence.** One panic in `weights.load` was attributed to a merge and
+  the merge reverted; three clean re-runs of the same binary then ran at 117.4 tok/s. Reproduce
+  any failure 2-3x before bisecting, and prefer testing the merge in place over reverting it.
+- **One idle sample is not a free box.** The live service restarts; a run started in the gap
+  between restarts collides. Require consecutive idle samples, and treat a foreign
+  `squid5090 generate|serve|bench` process as busy even at 2 MiB.
+- **A parity verdict must name its reference.** Rows carry `ref_sha`; failures carry
+  `first_diff` and the compared length, because a bare "False" is undebuggable.
+- **Peak VRAM that jumps mid-run means contamination.** A row whose GPU peak is ~2x the
+  sibling's is someone else's process in the measurement window - drop it, do not average it.
