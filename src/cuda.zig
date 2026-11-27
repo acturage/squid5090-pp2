@@ -140,6 +140,7 @@ pub extern "c" fn squid_cuda_memcpy_d2d_async(dst: *anyopaque, src: *const anyop
 pub extern "c" fn squid_cuda_memset_async(dst: *anyopaque, value: i32, bytes: usize, stream: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_device_sync() i32;
 pub extern "c" fn squid_cuda_set_device(device: i32) i32;
+pub extern "c" fn squid_cuda_mem_get_info(free_bytes: *usize, total_bytes: *usize) i32;
 pub extern "c" fn squid_cuda_device_count(out: *i32) i32;
 pub extern "c" fn squid_cuda_gpu_props(device: i32, out: *CGpuProps) i32;
 pub extern "c" fn squid_cuda_device_can_access_peer(out: *i32, device: i32, peer: i32) i32;

@@ -664,6 +664,43 @@ pub const Engine = struct {
         }
     }
 
+    /// One line of truth per owned visit about how much KV this device actually
+    /// populated. `positions_written` is the engine's own position counter at the
+    /// time of the call (not a readback of the bytes), capped by the visit's ring
+    /// capacity; for local (sliding-window) visits only the last `live_slots` of
+    /// the ring are live and `ring_head` is where the next token lands.
+    pub const KvVisitDiagnostic = struct {
+        visit: u32,
+        device: u32,
+        is_global: bool,
+        kv_cap: u32,
+        positions_written: u32,
+        ring_head: u32,
+        live_slots: u32,
+    };
+
+    pub fn kvDiagnostics(self: *const Engine, out: []KvVisitDiagnostic, position: u32) u32 {
+        var count: u32 = 0;
+        const pos: u32 = position;
+        var vi: u32 = 0;
+        while (vi < constants.visit_count and count < out.len) : (vi += 1) {
+            if (!self.owns_visit(vi)) continue;
+            const cap: u32 = @intCast(self.kv_cap[vi]);
+            const is_global: bool = self.schedule[vi].is_global;
+            out[count] = .{
+                .visit = vi,
+                .device = self.device_id,
+                .is_global = is_global,
+                .kv_cap = cap,
+                .positions_written = @min(pos, cap),
+                .ring_head = if (is_global or cap == 0) 0 else @mod(pos, cap),
+                .live_slots = @min(pos, cap),
+            };
+            count += 1;
+        }
+        return count;
+    }
+
     /// Allocate static host-RAM prefix KV cache (zero extra VRAM, zero malloc per request).
     /// Stores 4 local-state+ring checkpoints (~193 MiB each) + a 4K-token global-KV side-request shield.
     pub fn enable_prefix_cache(self: *Engine) void {

@@ -424,6 +424,13 @@ int32_t squid_cuda_memset_async(void* dst, int32_t value, size_t bytes, void* st
 int32_t squid_cuda_device_sync() { return (int32_t)cudaDeviceSynchronize(); }
 int32_t squid_cuda_set_device(int32_t device) { return (int32_t)cudaSetDevice(device); }
 
+// Free/total device memory in bytes. Used by longctx to attribute VRAM to a
+// single prefill chunk; cudaMemGetInfo is a driver query (no allocation, no
+// stream work), so it is safe to call from between synchronous chunks.
+int32_t squid_cuda_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
+    return (int32_t)cudaMemGetInfo(free_bytes, total_bytes);
+}
+
 // Hardware discovery. Launch geometry must be chosen from these numbers at runtime: the same
 // sm_120a binary runs on a 170-SM RTX 5090 and a 36-SM RTX 5060 Ti.
 struct CGpuProps {
