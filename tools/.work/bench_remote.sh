@@ -184,7 +184,27 @@ run_case() {
   if [ -f "$ref" ] && [ -n "$tl" ]; then
     local n
     n=$(sed 's/^TOKENS:[[:space:]]*//' "$ref" | tr ',' '\n' | grep -c . || true)
-    if [ "$(norm_tokens "$tl" "$n")" = "$(norm_tokens "$(cat "$ref")" "$n")" ]; then R_PARITY=1; else R_PARITY=0; fi
+    local refsha; refsha=$(sha1sum "$ref" | cut -d' ' -f1)
+    if [ "$(norm_tokens "$tl" "$n")" = "$(norm_tokens "$(cat "$ref")" "$n")" ]; then
+      R_PARITY=1
+    else
+      R_PARITY=0
+      # first index where the run departs from the reference, so a FAIL is diagnosable
+      local fd; fd=$(python3 - "$ref" "$logf" <<'EOFPY' 2>/dev/null || echo "?"
+import sys
+ref=open(sys.argv[1]).read().split("TOKENS:",1)[1].replace(" ","").split(",")
+run=""
+for line in open(sys.argv[2],errors="replace"):
+    if line.startswith("TOKENS:"): run=line.split(":",1)[1].replace(" ","").split(",")
+ref=[x.strip() for x in ref if x.strip()]; run=[x.strip() for x in run if x.strip()]
+n=min(len(ref),len(run))
+i=next((k for k in range(n) if ref[k]!=run[k]), None)
+print("end" if i is None else i)
+EOFPY
+)
+      R_NOTE="${R_NOTE:+$R_NOTE; }parity fail vs $(basename "$ref") sha=${refsha:0:8} first_diff=${fd} ref_len=${n}"
+    fi
+    R_NOTE="${R_NOTE:+$R_NOTE; }ref_sha=${refsha:0:8}"
   fi
 
   if [ "$style" = "needle" ]; then

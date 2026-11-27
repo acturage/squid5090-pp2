@@ -715,6 +715,21 @@ cmd_run() {
     return 0
   fi
 
+  # Log every reference we are about to compare against, with hash and age. A reference
+  # written moments ago may still have been mid-flight when it was copied, which produces
+  # a false parity failure; make that visible instead of mysterious.
+  local _lay _rf _age
+  for _lay in ${LAYOUTS//,/ }; do
+    _rf="$HERE/refs/$(ref_key A "$_lay")"
+    if [ -f "$_rf" ]; then
+      _age=$(( $(date +%s) - $(stat -c %Y "$_rf") ))
+      log "ref A/$_lay: sha=$(sha1sum "$_rf" | cut -d' ' -f1 | cut -c1-8) age=${_age}s ids=$(sed 's/^TOKENS:[[:space:]]*//' "$_rf" | tr ',' '\n' | grep -c .)"
+      [ "$_age" -lt 120 ] && log "WARN: ref A/$_lay was written ${_age}s ago - re-run 'ref' if parity looks wrong"
+    else
+      log "ref A/$_lay: MISSING - parity will be na for this layout"
+    fi
+  done
+
   rsh "mkdir -p $RO/prompts $RO/refs $RO/logs"
   rsync -a "$envf" "$IRON_HOST:$RO/bench.env"
   rsync -a "$HERE/refs/" "$IRON_HOST:$RO/refs/"
