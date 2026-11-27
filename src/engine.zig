@@ -250,7 +250,6 @@ pub const Engine = struct {
     router_logits: [*]f32 = undefined,
     route_ids: [*]i32 = undefined,
     route_w: [*]f32 = undefined,
-    exp_groups: *anyopaque = undefined,
     moe_act_h: *anyopaque = undefined,
     moe_down: [*]f32 = undefined,
     moe_slot_out: [*]f32 = undefined,
@@ -404,8 +403,6 @@ pub const Engine = struct {
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.join_event, 1));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.done_event, 1));
 
-        const expert_groups_bytes: u64 = cuda.squid_sizeof_expert_groups();
-        tiger.assert(expert_groups_bytes > 0);
         const has_dspark: bool = (weights.dspark.loaded != 0);
 
         // Pass 1: compute exact aligned runtime VRAM requirement -> 1 single cudaMalloc!
@@ -414,7 +411,6 @@ pub const Engine = struct {
             context_tokens_max,
             kv_format,
             has_dspark,
-            expert_groups_bytes,
             owner_device,
         );
         self.arena = vram_arena.VRAMArena.init(runtime_bytes);
@@ -514,7 +510,6 @@ pub const Engine = struct {
         self.router_logits = self.arena.alloc_many(f32, b_max * constants.expert_count);
         self.route_ids = self.arena.alloc_many(i32, b_max * constants.top_k_experts);
         self.route_w = self.arena.alloc_many(f32, b_max * constants.top_k_experts);
-        self.exp_groups = self.arena.alloc_raw(expert_groups_bytes);
         self.moe_act_h = self.arena.alloc_raw(b_max * constants.top_k_experts * constants.intermediate_dim * 2);
         self.moe_down = self.arena.alloc_many(f32, b_max * constants.hidden_dim);
         self.moe_slot_out = self.arena.alloc_many(f32, b_max * constants.top_k_experts * constants.hidden_dim);
@@ -2620,8 +2615,8 @@ pub const Engine = struct {
                     self.stream,
                 );
             }
-            cuda.squid_launch_moe_gate_up_h(&lw.w13, self.mlp_normed_h, self.route_ids, self.exp_groups, self.moe_act_h, batch_size, self.stream);
-            cuda.squid_launch_moe_down_h(&lw.w2, self.moe_act_h, self.route_ids, self.route_w, self.exp_groups, self.moe_down, batch_size, self.stream);
+            cuda.squid_launch_moe_gate_up_h(&lw.w13, self.mlp_normed_h, self.route_ids, self.moe_act_h, batch_size, self.stream);
+            cuda.squid_launch_moe_down_h(&lw.w2, self.moe_act_h, self.route_ids, self.route_w, self.moe_down, batch_size, self.stream);
 
             if (vi >= 12 and vi < 24) {
                 self.debug_print_visit_state(vi, batch_size);
@@ -3033,7 +3028,6 @@ fn compute_runtime_vram_bytes(
     context_tokens_max: u32,
     kv_format: constants.KVFormat,
     has_dspark: bool,
-    expert_groups_bytes: u64,
     owner_device: ?u32,
 ) u64 {
     const a = constants.vram_alignment_bytes;
@@ -3101,7 +3095,6 @@ fn compute_runtime_vram_bytes(
     total += tiger.align_up_u64(3 * b * constants.gate_rank * 4, a); // ctrl_d
     total += tiger.align_up_u64(b * constants.expert_count * 4, a); // router_logits
     total += 2 * tiger.align_up_u64(b * constants.top_k_experts * 4, a); // route_ids, route_w
-    total += tiger.align_up_u64(expert_groups_bytes, a);
     total += tiger.align_up_u64(b * constants.top_k_experts * constants.intermediate_dim * 2, a); // moe_act_h
     total += tiger.align_up_u64(b * constants.hidden_dim * 4, a); // moe_down
     total += tiger.align_up_u64(b * constants.top_k_experts * constants.hidden_dim * 4, a); // moe_slot_out

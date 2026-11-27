@@ -86,11 +86,13 @@ void launch_qkvrg_fused(
 void launch_f32_to_f16(const float* src, __half* dst, int n, cudaStream_t stream);
 
 // MoE Gate+Up + Softcapped SwiGLU (reads half x, writes half out_act!)
+// Grid is (2*INTERMEDIATE/MOE_TILE, TOP_K): the kernel derives the deduped
+// (token,expert) list from route_ids itself and each CTA walks a chunk of it,
+// so the launch size is independent of B (see moe_up_tc_kernel).
 void launch_moe_gate_up_h(
     const ExpertBank& w13,
     const __half* x_h,         // [B, HIDDEN]
     const int32_t* route_ids,  // [B, TOP_K]
-    const ExpertGroups* groups,// used when B > 1
     __half* out_act_h,         // [B, TOP_K, INTERMEDIATE]
     int B,
     cudaStream_t stream);
@@ -101,7 +103,6 @@ void launch_moe_down_h(
     const __half* act_h,       // [B, TOP_K, INTERMEDIATE]
     const int32_t* route_ids,  // [B, TOP_K]
     const float* route_w,      // [B, TOP_K]
-    const ExpertGroups* groups,// used when B > 1
     float* out_down,           // [B, HIDDEN]
     int B,
     cudaStream_t stream,
