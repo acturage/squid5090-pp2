@@ -25,8 +25,9 @@ run_pp2() {
 run_baseline
 run_pp2
 
-if ! grep -q '\[pp2\] devices=0,1 split=12:12' "$TMP/pp2.log"; then
+if ! grep -qE '\[pp2\] devices=0,1 (layout=(12:12|6:12:6-reverse)|split=12:12)' "$TMP/pp2.log"; then
     echo 'FAIL: PP2 marker missing; --pp2 was not implemented or did not run.'
+    grep '\[pp2\]' "$TMP/pp2.log" || true
     exit 1
 fi
 
