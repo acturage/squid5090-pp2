@@ -22,22 +22,32 @@ is unreachable from `--pp2`: it is only wired into the single-GPU `Engine.genera
 measurement** — larger contexts add global-attention work, KV traffic and cache pressure, so the
 real curve must be measured (see OPT-111 / `longctx --pp2`).
 
-## The correctness block
+## The correctness block — a tile-remainder condition, not a length limit
 
-Single-GPU (no `--pp2`) and the per-8 PP2 path agree with each other; batched diverges:
+Single-GPU (no `--pp2`) and the per-8 PP2 path agree with each other; batched diverges. The trigger
+is not the prompt length but the length of the batched chunk:
 
-| prompt | batched prefix | exact tail | single-GPU | per-8 | batched |
-|---|---|---|---|---|---|
-| 752 | 744 | 8 | 52,155682 | same | **same** |
-| 768 | 760 | 8 | 68014,146043 | same | **196997,825** |
-| 1024 | 1016 | 8 | 68014,146043 | same | 196997,825 |
-| 4096 | 2048 + 2040 | 8 | 68014,146043 | same | 196997,825 |
+| prompt | batched chunk | chunk mod 256 | verdict |
+|---|---|---|---|
+| 256 | 248 | 248 | **OK** (zero full tiles) |
+| 512 | 504 | 248 | MISMATCH |
+| 760 | 752 | 240 | OK |
+| 768 | 760 | 248 | MISMATCH |
+| 776 | 768 | 0 | OK |
+| 784 / 792 / 800 | 776 / 784 / 792 | 8 / 16 / 24 | OK |
+| 1024 | 1016 | 248 | MISMATCH |
+| 1032 | 1024 | 0 | OK |
+| 2048 | 2040 | 248 | MISMATCH |
+| 4096 | 2048 then 2040 | 0 then 248 | MISMATCH |
 
-Above 752 the batched path keeps returning its short-context answer — it behaves as if the context
-stopped growing. The structure (batched chunk + 8-token exact tail) is identical in the correct and
-incorrect cases, so chunk size is not the cause. The suspect is the state handed from the batched
-chunk to the trailing exact chunk: absolute position bookkeeping, short-conv ring commit, or the
-residual/block carry.
+**Rule: fails iff chunk >= 256 and chunk % 256 == 248** — one or more full 256-token tiles plus a
+248-token remainder. A 248-token remainder with no full tile is correct, which is why every small
+prompt passed and why the bug looked like a threshold.
+
+248 = 31 x 8, so the shape is a tail that consumes full 8-token slots and leaves the last slot of a
+32-slot group unwritten, or a mask/loop bound derived from `chunk % 256` with an off-by-one. Suspect
+every derivation of tile count, slot mask or loop bound from `batch_size / 256`, `/ 8`, `>> 8`,
+`& 255` in `cuda/kernels_prefill.cu` and `cuda/kernels_common.cuh`.
 
 ## Acceptance bar (all required before this reaches the service)
 
