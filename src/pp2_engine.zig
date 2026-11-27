@@ -531,6 +531,13 @@ pub const PP2Engine = struct {
             // Leave at least one token for the exact LM-head chunk.
             if (tiger.getenv("SQUID_NO_TC_PREFILL") == null and remaining > 32) {
                 var chunk: u32 = @min(pp2_prefill_batch_max, (remaining - 1) & ~@as(u32, 7));
+                // DIAGNOSTIC 2: an 8-token retreat did NOT fix it (chunk 752 fails at n=768 yet
+                // passes at n=760), so the defect is not the remainder residue. This variant forces
+                // every batched chunk to be a whole number of 256-token groups - the only shape in
+                // which the TM=128 tiling is unambiguously exercised - and pushes everything else
+                // through the exact per-8 path. Correctness probe first; speed is secondary.
+                chunk &= ~@as(u32, 255);
+                if (chunk < 256) chunk = 0;
                 if (self.prefix_cache_enabled and update_session) {
                     for (targets) |target| {
                         if (target > pi and target < prompt_len and target - pi < chunk) {
