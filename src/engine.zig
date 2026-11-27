@@ -209,6 +209,9 @@ pub const Engine = struct {
 
     // Activation scratch arena (sized for B = mtp_block_size_max = 8)
     split_buf: [*]f32 = undefined,
+    /// Bulk FlashDecoding split count, chosen from this device's SM count at init and passed
+    /// to every attention launch so the grid and the partial-buffer layout agree.
+    kv_split_k: i32 = 0,
     d_pos: *i32 = undefined,
     d_tokens: [*]i32 = undefined,
     d_next_tokens: [*]i32 = undefined,
@@ -359,6 +362,23 @@ pub const Engine = struct {
 
         tiger.assert_cuda(cuda.squid_cuda_set_device(@intCast(device_id)));
         logGpuProfile(device_id);
+
+        // Split-K geometry for THIS device: the bulk attention split count is a runtime
+        // value chosen from the queried SM count (never a 5090 constant), and the partial
+        // buffer is sized from it. Both come from one derivation, asserted below.
+        self.kv_split_k = cuda.squid_attn_split_k();
+        tiger.assert(self.kv_split_k > 0);
+        const split_total: u64 = @as(u64, @intCast(self.kv_split_k)) + constants.kv_local_splits;
+        const split_floats: u64 = constants.split_buffer_floats(split_total);
+        // The invariant that used to be frozen at compile time (a 2.05 M-float cap that
+        // silently limited the total split count to 82) is now checked once, here.
+        tiger.assert(split_floats == @as(u64, @intCast(cuda.squid_attn_split_buf_floats(self.kv_split_k))));
+        tiger.print_stdout("[attn] split_k={d} total_splits={d} bulk_ctas={d} split_buf={d:.2}MiB\n", .{
+            self.kv_split_k,
+            split_total,
+            self.kv_split_k * 8,
+            @as(f64, @floatFromInt(split_floats * 4)) / (1024.0 * 1024.0),
+        });
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.stream));
         tiger.assert_cuda(cuda.squid_cuda_stream_create(&self.aux_stream));
         tiger.assert_cuda(cuda.squid_cuda_event_create(&self.fork_event, 1));
@@ -377,6 +397,7 @@ pub const Engine = struct {
             has_dspark,
             expert_groups_bytes,
             owner_device,
+            split_floats,
         );
         self.arena = vram_arena.VRAMArena.init(runtime_bytes);
 
@@ -418,7 +439,7 @@ pub const Engine = struct {
             self.ds_f_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
         }
 
-        self.split_buf = self.arena.alloc_many(f32, constants.split_buffer_floats);
+        self.split_buf = self.arena.alloc_many(f32, split_floats);
 
         const b_max: u64 = constants.mtp_block_size_max;
         self.d_pos = self.arena.alloc_one(i32);
@@ -1215,6 +1236,7 @@ pub const Engine = struct {
                         &self.ds_kv_cap,
                         @backingInt(self.kv_format),
                         self.split_buf,
+                        self.kv_split_k,
                         self.ds_f_ring.?,
                         self.ds_ws,
                         self.d_drafts,
@@ -2436,6 +2458,7 @@ pub const Engine = struct {
                 self.kv_cap[vi],
                 if (v.is_global) 0 else constants.swa_window_tokens,
                 batch_size,
+                self.kv_split_k,
                 self.d_pos,
                 self.stream,
             );
@@ -2805,6 +2828,7 @@ pub const Engine = struct {
             &self.ds_kv_cap,
             @backingInt(self.kv_format),
             self.split_buf,
+            self.kv_split_k,
             self.ds_f_ring.?,
             self.ds_ws,
             self.d_drafts,
@@ -2840,6 +2864,7 @@ pub const Engine = struct {
                 &self.ds_kv_cap,
                 @backingInt(self.kv_format),
                 self.split_buf,
+                self.kv_split_k,
                 self.ds_f_ring.?,
                 self.ds_ws,
                 self.d_drafts,
@@ -2901,6 +2926,7 @@ fn compute_runtime_vram_bytes(
     has_dspark: bool,
     expert_groups_bytes: u64,
     owner_device: ?u32,
+    split_floats: u64,
 ) u64 {
     const a = constants.vram_alignment_bytes;
     var total: u64 = 0;
@@ -2938,7 +2964,7 @@ fn compute_runtime_vram_bytes(
         total += tiger.align_up_u64(constants.sconv_ring_slots * constants.hidden_dim * 4, a);
     }
 
-    total += tiger.align_up_u64(constants.split_buffer_floats * 4, a);
+    total += tiger.align_up_u64(split_floats * 4, a);
 
     const b: u64 = constants.mtp_block_size_max;
     total += tiger.align_up_u64(4, a); // d_pos

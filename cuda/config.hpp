@@ -94,9 +94,39 @@ struct SampleConfig {
     uint64_t seed;
 };
 
-constexpr int KV_SPLIT_K = 64;    // 8 KV heads x 64 bulk splits = 512 CTAs (3.0 blocks/SM!)
+// ---------------------------------------------------------------------------
+// FlashDecoding split-K geometry (attention partial buffer).
+//
+// The bulk (full/global) attention kernel is launched as dim3(NUM_KV_HEADS, S): 8 KV
+// heads x S KV-chunk splits. S was a compile-time 64 inherited from the 170-SM RTX 5090
+// (8*64 = 512 CTAs = 3.0 blocks/SM there); on a 36-SM 5060 Ti that is 14.2 CTAs/SM, i.e.
+// several waves of a kernel that only needs one. S is therefore a RUNTIME value chosen
+// from the queried SM count (choose_kv_split_k), and nothing here may assume it.
+// Historical compile-time bulk split count, kept only as the seed value for
+// choose_kv_split_k() until the count is derived from the SM count.
+constexpr int KV_SPLIT_K = 64;
 constexpr int KV_LOCAL_SPLITS = 17; // 17 x 64 = 1088 >= 1024+8 (1 single tile per CTA!)
-constexpr int KV_TOTAL_SPLITS = KV_SPLIT_K + KV_LOCAL_SPLITS; // 81 slots in split_buf
+// Sanity bound on the runtime choice (asserted at init; not a buffer size).
+constexpr int KV_SPLIT_K_MAX = 128;
+
+// One split slot of the partial buffer, per (query head, batch row):
+//   m = online-softmax max (1 float), d = softmax denominator (1 float),
+//   o = unnormalised numerator over HEAD_DIM (128 floats)  -> 2 + HEAD_DIM = 130 floats.
+constexpr int SPLIT_SLOT_FLOATS = 2 + HEAD_DIM;
+
+// Partial-buffer size in floats for a bulk split count of `split_k`:
+//   rows  = NUM_HEADS * MTP_BLOCK_SIZE (24 query heads x 8 batch rows == MAX_VERIFY_B,
+//           the deepest row index the merge walks),
+//   slots = split_k (bulk) + KV_LOCAL_SPLITS (local SWA / global tail),
+// and the three regions (all m, all d, all o) are each rows*slots floats with o
+// carrying the extra HEAD_DIM factor.  Sizing is always derived from this function so
+// the Zig arena allocation and the C kernel indexing cannot drift apart.
+constexpr size_t split_buf_floats_for(int split_k) {
+    return (size_t)NUM_HEADS * MTP_BLOCK_SIZE * (size_t)(split_k + KV_LOCAL_SPLITS) * SPLIT_SLOT_FLOATS;
+}
+
+// Implemented in kernels_inkling.cu (needs the bulk kernel's measured blocks/SM).
+int choose_kv_split_k(int sm_count);
 constexpr int KV_Q4_GROUP = 64;  // 2 groups per 128-dim head
 constexpr int KV_Q4_GROUPS_PER_HEAD = HEAD_DIM / KV_Q4_GROUP; // 2
 constexpr int KV_Q4_SCALES_PER_TOK = NUM_KV_HEADS * KV_Q4_GROUPS_PER_HEAD; // 16

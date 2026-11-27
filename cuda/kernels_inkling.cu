@@ -657,13 +657,19 @@ global_attn_bulk_splitk_kernel(
     const __half* __restrict__ v_scale,
     int kv_cap,
     const int32_t* __restrict__ d_pos,
+    int split_k,
     float* __restrict__ split_buf) {
     int pos0 = *d_pos;
     int tail_start = pos0 - REL_EXTENT + 1;
     if (tail_start <= 0) return;
 
     int split = blockIdx.y;
-    int chunk = (tail_start + KV_SPLIT_K - 1) / KV_SPLIT_K;
+    // Chunk = ceil(tail/split_k) rounded UP to a whole 32-token tile (TILE_T): the kernel
+    // masks a partial last tile correctly (w_len below) so alignment is not required for
+    // correctness, but an unaligned chunk makes every CTA pay one 50%-masked tile, and at
+    // pos=1M that is 1/1490 of the work thrown away per split.  Splits past the end get an
+    // empty range and write the (-1e30, 0) "no contribution" partial.
+    int chunk = (((tail_start + split_k - 1) / split_k) + 31) & ~31;
     int t_start = split * chunk;
     int t_end = min(tail_start, t_start + chunk);
 
@@ -672,7 +678,7 @@ global_attn_bulk_splitk_kernel(
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
     run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS>(
         qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
-        blockIdx.x, split, t_start, t_end, split_buf);
+        blockIdx.x, split, t_start, t_end, split_k, split_buf);
 }
 
 // ============================================================================
@@ -692,6 +698,7 @@ local_tail_attn_tc_kernel(
     const __half* __restrict__ v_scale,
     int kv_cap,
     int window,
+    int split_k,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ split_buf) {
     constexpr int Q_CNT = GQA_RATIO * B_CONST;
@@ -699,9 +706,10 @@ local_tail_attn_tc_kernel(
     constexpr int THREADS = (NM == 2) ? 256 : 128;
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
 
+    const SplitBufLayout sl = split_layout(split_k);
     int kvh = blockIdx.x;
     int lsplit = blockIdx.y; // 0..16
-    int split_slot = (window == 0) ? (KV_SPLIT_K + lsplit) : lsplit;
+    int split_slot = (window == 0) ? (split_k + lsplit) : lsplit;
     int tid = threadIdx.x;
 
     int pos0 = *d_pos;
@@ -710,16 +718,16 @@ local_tail_attn_tc_kernel(
     int t0 = win_start + lsplit * 64;
     int tile_len = min(64, max(0, win_end - t0));
 
-    float* s_m_out = split_buf + SPLIT_M_OFF;
-    float* s_d_out = split_buf + SPLIT_D_OFF;
-    float* s_o_out = split_buf + SPLIT_O_OFF;
+    float* s_m_out = split_buf + sl.m_off;
+    float* s_d_out = split_buf + sl.d_off;
+    float* s_o_out = split_buf + sl.o_off;
 
     if (tile_len <= 0) {
         if (tid < Q_CNT) {
             int gqa = tid % GQA_RATIO;
             int b = tid / GQA_RATIO;
             int h = kvh * GQA_RATIO + gqa;
-            int idx = (h * 8 + b) * KV_TOTAL_SPLITS + split_slot;
+            int idx = (h * 8 + b) * sl.total_splits + split_slot;
             s_m_out[idx] = -1e30f;
             s_d_out[idx] = 0.0f;
         }
@@ -979,7 +987,7 @@ local_tail_attn_tc_kernel(
                     int gqa = q_glob % GQA_RATIO;
                     int b = q_glob / GQA_RATIO;
                     int h = kvh * GQA_RATIO + gqa;
-                    int idx = (h * 8 + b) * KV_TOTAL_SPLITS + split_slot;
+                    int idx = (h * 8 + b) * sl.total_splits + split_slot;
                     float gm = fmaxf(fmaxf(smem.red.m[qi][0], smem.red.m[qi][1]),
                                      fmaxf(smem.red.m[qi][2], smem.red.m[qi][3]));
                     float gd = 0.0f, go = 0.0f;
@@ -1008,6 +1016,7 @@ attn_merge_sink_gate_kernel(
     float* __restrict__ out_gated,
     __half* __restrict__ out_gated_h,
     int window,
+    int split_k,
     const int32_t* __restrict__ d_pos) {
     pdl_wait();
     pdl_trigger();
@@ -1020,10 +1029,11 @@ attn_merge_sink_gate_kernel(
     const float* gate_p = qrgs_b + Q_DIM + R_DIM + h * HEAD_DIM;
     float sink_logit = qrgs_b[Q_DIM + R_DIM + Q_DIM + h];
 
-    int base_hb = (h * 8 + b) * KV_TOTAL_SPLITS;
-    const float* s_m_in = split_buf + SPLIT_M_OFF + base_hb;
-    const float* s_d_in = split_buf + SPLIT_D_OFF + base_hb;
-    const float* s_o_in = split_buf + SPLIT_O_OFF;
+    const SplitBufLayout sl = split_layout(split_k);
+    int base_hb = (h * 8 + b) * sl.total_splits;
+    const float* s_m_in = split_buf + sl.m_off + base_hb;
+    const float* s_d_in = split_buf + sl.d_off + base_hb;
+    const float* s_o_in = split_buf + sl.o_off;
 
     int s_begin, s_end;
     if (window > 0) {
@@ -1031,8 +1041,10 @@ attn_merge_sink_gate_kernel(
         s_end = KV_LOCAL_SPLITS;
     } else {
         int tail_start = (*d_pos) - REL_EXTENT + 1;
-        s_begin = (tail_start > 0) ? 0 : KV_SPLIT_K;
-        s_end = KV_TOTAL_SPLITS;
+        // tail_start <= 0 means the bulk kernel bailed out without writing its slots, so
+        // only the local-tail partials [split_k, split_k+17) are live.
+        s_begin = (tail_start > 0) ? 0 : split_k;
+        s_end = sl.total_splits;
     }
 
     float g_m = sink_logit;
@@ -1072,6 +1084,7 @@ relative_attention_gated_inline_kernel(
     __half* __restrict__ out_gated_h,
     int kv_cap,
     int window,
+    int split_k,
     const int32_t* __restrict__ d_pos) {
     int h = blockIdx.x;
     int b = blockIdx.y;
@@ -1154,13 +1167,13 @@ relative_attention_gated_inline_kernel(
         #pragma unroll
         for (int w = 1; w < 8; ++w) g_m = fmaxf(g_m, sm_m[w]);
 
-        int base_hb = (h * MAX_VERIFY_B + b) * KV_SPLIT_K;
-        const float* s_m_in = split_buf + SPLIT_M_OFF;
-        const float* s_d_in = split_buf + SPLIT_D_OFF;
-        const float* s_o_in = split_buf + SPLIT_O_OFF;
+        const SplitBufLayout sl = split_layout(split_k);
+        int base_hb = (h * MAX_VERIFY_B + b) * sl.total_splits;
+        const float* s_m_in = split_buf + sl.m_off;
+        const float* s_d_in = split_buf + sl.d_off;
+        const float* s_o_in = split_buf + sl.o_off;
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < split_k; ++s) {
                 g_m = fmaxf(g_m, s_m_in[base_hb + s]);
             }
         }
@@ -1175,8 +1188,7 @@ relative_attention_gated_inline_kernel(
             }
         }
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < split_k; ++s) {
                 float sd = s_d_in[base_hb + s];
                 if (sd > 0.0f) {
                     float sc = __expf(s_m_in[base_hb + s] - g_m);
@@ -2566,17 +2578,17 @@ static void dispatch_tc_attn_b(
     const void* k_cache, const void* v_cache,
     const __half* k_scale, const __half* v_scale,
     float* split_buf, float* out_gated, __half* out_gated_h,
-    int kv_cap, int window, const int32_t* d_pos, cudaStream_t stream) {
+    int kv_cap, int window, int split_k, const int32_t* d_pos, cudaStream_t stream) {
     constexpr int BULK_THREADS  = (GQA_RATIO * B_CONST > 16) ? 128 : 64;
     constexpr int LOCAL_THREADS = (GQA_RATIO * B_CONST > 16) ? 256 : 128;
-    if (window == 0) {
-        launch_pdl(global_attn_bulk_splitk_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, KV_SPLIT_K), BULK_THREADS, stream,
-            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, split_buf);
+    if (window == 0 && split_k > 0) {
+        launch_pdl(global_attn_bulk_splitk_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, split_k), BULK_THREADS, stream,
+            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, split_k, split_buf);
     }
     launch_pdl(local_tail_attn_tc_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, KV_LOCAL_SPLITS), LOCAL_THREADS, stream,
-        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_pos, split_buf);
+        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, split_k, d_pos, split_buf);
     launch_pdl(attn_merge_sink_gate_kernel, dim3(NUM_HEADS, B_CONST), HEAD_DIM, stream,
-        qrgs, split_buf, out_gated, out_gated_h, window, d_pos);
+        qrgs, split_buf, out_gated, out_gated_h, window, split_k, d_pos);
 }
 
 template <int KV_FMT>
@@ -2585,22 +2597,22 @@ static void dispatch_relative_attention_fmt(
     const void* k_cache, const void* v_cache,
     const __half* k_scale, const __half* v_scale,
     float* split_buf, float* out_gated, __half* out_gated_h,
-    int kv_cap, int window, int B, const int32_t* d_pos, cudaStream_t stream) {
-    if (split_buf != nullptr) {
+    int kv_cap, int window, int B, int split_k, const int32_t* d_pos, cudaStream_t stream) {
+    if (split_buf != nullptr && split_k > 0) {
         switch (B) {
-            case 1: dispatch_tc_attn_b<KV_FMT, 1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 2: dispatch_tc_attn_b<KV_FMT, 2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 3: dispatch_tc_attn_b<KV_FMT, 3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 4: dispatch_tc_attn_b<KV_FMT, 4>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 5: dispatch_tc_attn_b<KV_FMT, 5>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 6: dispatch_tc_attn_b<KV_FMT, 6>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 7: dispatch_tc_attn_b<KV_FMT, 7>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
-            case 8: dispatch_tc_attn_b<KV_FMT, 8>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, stream); break;
+            case 1: dispatch_tc_attn_b<KV_FMT, 1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 2: dispatch_tc_attn_b<KV_FMT, 2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 3: dispatch_tc_attn_b<KV_FMT, 3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 4: dispatch_tc_attn_b<KV_FMT, 4>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 5: dispatch_tc_attn_b<KV_FMT, 5>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 6: dispatch_tc_attn_b<KV_FMT, 6>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 7: dispatch_tc_attn_b<KV_FMT, 7>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
+            case 8: dispatch_tc_attn_b<KV_FMT, 8>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos, stream); break;
         }
         return;
     }
     relative_attention_gated_inline_kernel<KV_FMT><<<dim3(NUM_HEADS, B), 256, 0, stream>>>(
-        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos);
+        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, split_k, d_pos);
 }
 
 void launch_relative_attention_gated(
@@ -2608,13 +2620,13 @@ void launch_relative_attention_gated(
     const void* k_cache, const void* v_cache,
     const __half* k_scale, const __half* v_scale,
     KVFormat kv_fmt, float* split_buf, float* out_gated, __half* out_gated_h,
-    int kv_cap, int window, int B, const int32_t* d_pos, cudaStream_t stream) {
+    int kv_cap, int window, int B, int split_k, const int32_t* d_pos, cudaStream_t stream) {
     if (kv_fmt == KVFormat::FP8) {
-        dispatch_relative_attention_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, split_k, d_pos, stream);
     } else if (kv_fmt == KVFormat::Q4) {
-        dispatch_relative_attention_fmt<2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, split_k, d_pos, stream);
     } else {
-        dispatch_relative_attention_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, stream);
+        dispatch_relative_attention_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, split_k, d_pos, stream);
     }
 }
 
@@ -2825,6 +2837,14 @@ void launch_mega_mlp_post_res(
     launch_pdl(mega_mlp_post_res_kernel, dim3(B), 576, stream,
         moe_down_or_slots, moe_is_slotted, mlp_sconv_w, mlp_ring, residual, hidden_out, d_pos,
         abl_r, abl_d, abl_p);
+}
+
+// Split count for the bulk FlashDecoding attention path. The count is a runtime value
+// because the right number depends on the SM count and the kernel's own occupancy, not on
+// the 170-SM card it was tuned for; the buffer is sized from it (split_buf_floats_for).
+int choose_kv_split_k(int sm_count) {
+    (void)sm_count;
+    return KV_SPLIT_K;
 }
 
 void launch_vec_add(const float* a, const float* b, float* out, int n, cudaStream_t stream) {

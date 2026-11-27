@@ -231,12 +231,14 @@ void launch_relative_attention_gated(
     const __half* k_scale,              // optional: FP8 [cap, 8], Q4 [cap, 16]
     const __half* v_scale,              // optional: FP8 [cap, 8], Q4 [cap, 16]
     KVFormat kv_fmt,
-    float* split_buf,                   // [600000] floats scratch for global Split-K partials
+    float* split_buf,                   // split_buf_floats_for(split_k) floats of Split-K partials
     float* out_gated,                   // [B, 3072]
     __half* out_gated_h,                // optional [B, 3072]
     int kv_cap,
     int window,                         // 1024 for local, 0 for global
-    int B, const int32_t* d_pos,
+    int B,
+    int split_k,                        // bulk split count (choose_kv_split_k); grid y = split_k
+    const int32_t* d_pos,
     cudaStream_t stream);
 
 // 64-block parallel half-warp NVFP4 MoE Router + Fused Top-8 & ExpertGroups + Free moe_down zeroing!
@@ -439,7 +441,8 @@ void launch_dspark_draft(
     const __half* ctx_vs[MTP_LAYERS],
     int ctx_cap[MTP_LAYERS],
     KVFormat global_kv_fmt,
-    float* split_buf,              // [600000] floats scratch for global Split-K
+    float* split_buf,              // split_buf_floats_for(split_k) floats of Split-K partials
+    int split_k,                   // bulk split count (choose_kv_split_k); grid y = split_k
     const float* f_ring,           // [16, HIDDEN], reads (pos - 1) & 15
     float* workspace,              // preallocated workspace for DSpark block & Markov head
     int32_t* out_draft_tokens,     // [num_drafts]

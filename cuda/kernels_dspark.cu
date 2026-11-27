@@ -238,6 +238,7 @@ dspark_global_attn_bulk_splitk_kernel(
     const __half* __restrict__ cks,
     const __half* __restrict__ cvs,
     int cap,
+    int split_k,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ split_buf) {
     int p = *d_pos;
@@ -246,13 +247,14 @@ dspark_global_attn_bulk_splitk_kernel(
     int first = (p > cap) ? (p - cap) : 0;
     int total_len = p - first;
     int split = blockIdx.y;
-    int chunk = (total_len + KV_SPLIT_K - 1) / KV_SPLIT_K;
+    // 32-aligned chunk, as in global_attn_bulk_splitk_kernel (tile efficiency only).
+    int chunk = (((total_len + split_k - 1) / split_k) + 31) & ~31;
     int t_start = first + split * chunk;
     int t_end = min(p, t_start + chunk);
 
     constexpr int QKV_STRIDE = Q_DIM + 2 * KV_DIM;
     run_tc_bulk_splitk<KV_FMT, 24, QKV_STRIDE, 128>(
-        qkv, ck, cv, cks, cvs, cap, blockIdx.x, split, t_start, t_end, split_buf);
+        qkv, ck, cv, cks, cvs, cap, blockIdx.x, split, t_start, t_end, split_k, split_buf);
 }
 
 // DSpark Block Attention writing __half directly for w_o linear_h!
@@ -264,7 +266,7 @@ dspark_block_attn_kernel(
     const __nv_bfloat16* __restrict__ ck,
     const __nv_bfloat16* __restrict__ cv,
     const float* __restrict__ split_buf,
-    int cap, int window,
+    int cap, int window, int split_k,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ out,
     __half* __restrict__ out_h) {
@@ -340,13 +342,13 @@ dspark_block_attn_kernel(
         #pragma unroll
         for (int w = 1; w < 8; ++w) g_m = fmaxf(g_m, sm_m[w]);
 
-        int base_hr = (h * MAX_VERIFY_B + r) * KV_TOTAL_SPLITS;
-        const float* s_m_in = split_buf + SPLIT_M_OFF;
-        const float* s_d_in = split_buf + SPLIT_D_OFF;
-        const float* s_o_in = split_buf + SPLIT_O_OFF;
+        const SplitBufLayout sl = split_layout(split_k);
+        int base_hr = (h * MAX_VERIFY_B + r) * sl.total_splits;
+        const float* s_m_in = split_buf + sl.m_off;
+        const float* s_d_in = split_buf + sl.d_off;
+        const float* s_o_in = split_buf + sl.o_off;
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < split_k; ++s) {
                 g_m = fmaxf(g_m, s_m_in[base_hr + s]);
             }
         }
@@ -361,8 +363,7 @@ dspark_block_attn_kernel(
             }
         }
         if (has_bulk) {
-            #pragma unroll
-            for (int s = 0; s < KV_SPLIT_K; ++s) {
+            for (int s = 0; s < split_k; ++s) {
                 float sd = s_d_in[base_hr + s];
                 if (sd > 0.0f) {
                     float sc = __expf(s_m_in[base_hr + s] - g_m);
@@ -869,7 +870,7 @@ void launch_dspark_draft(
     const ModelWeights& mw, const int32_t* d_anchor_token, const int32_t* d_pos, int num_drafts,
     void* ctx_k[MTP_LAYERS], void* ctx_v[MTP_LAYERS],
     const __half* ctx_ks[MTP_LAYERS], const __half* ctx_vs[MTP_LAYERS],
-    int ctx_cap[MTP_LAYERS], KVFormat global_kv_fmt, float* split_buf,
+    int ctx_cap[MTP_LAYERS], KVFormat global_kv_fmt, float* split_buf, int split_k,
     const float* f_ring, float* ws, int32_t* out_draft_tokens, float* out_draft_conf, cudaStream_t stream) {
     const DsparkWeights& dw = mw.dspark;
 
@@ -913,21 +914,21 @@ void launch_dspark_draft(
         dspark_block_qk_rope_kernel<<<dim3(MTP_BLOCK_SIZE, NUM_HEADS + NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
             qkv, dl.q_norm, dl.k_norm, d_pos);
         if (!dl.is_local) {
-            dim3 sgrid(NUM_KV_HEADS, KV_SPLIT_K);
+            dim3 sgrid(NUM_KV_HEADS, split_k);
             if (global_kv_fmt == KVFormat::FP8) {
                 dspark_global_attn_bulk_splitk_kernel<1><<<sgrid, 128, 0, stream>>>(
-                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], d_pos, split_buf);
+                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], split_k, d_pos, split_buf);
             } else if (global_kv_fmt == KVFormat::Q4) {
                 dspark_global_attn_bulk_splitk_kernel<2><<<sgrid, 128, 0, stream>>>(
-                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], d_pos, split_buf);
+                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], split_k, d_pos, split_buf);
             } else {
                 dspark_global_attn_bulk_splitk_kernel<0><<<sgrid, 128, 0, stream>>>(
-                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], d_pos, split_buf);
+                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], split_k, d_pos, split_buf);
             }
         }
         dspark_block_attn_kernel<<<dim3(NUM_HEADS, MTP_BLOCK_SIZE), 256, 0, stream>>>(
             qkv, static_cast<const __nv_bfloat16*>(ctx_k[l]), static_cast<const __nv_bfloat16*>(ctx_v[l]),
-            dl.is_local ? nullptr : split_buf, ctx_cap[l], dl.is_local ? SWA_WINDOW : 0, d_pos,
+            dl.is_local ? nullptr : split_buf, ctx_cap[l], dl.is_local ? SWA_WINDOW : 0, split_k, d_pos,
             use_half ? nullptr : attn_out, use_half ? attn_out_h : nullptr);
         if (use_half) launch_linear_h(dl.w_o, attn_out_h, block_x, MTP_BLOCK_SIZE, true, stream);
         else          launch_linear(dl.w_o, attn_out, block_x, MTP_BLOCK_SIZE, true, stream);

@@ -305,12 +305,32 @@ __device__ __forceinline__ void ldmatrix_x2_trans(
                  : "=r"(r0), "=r"(r1) : "r"(addr));
 }
 
-// Split-K attention partial buffer offsets (NUM_HEADS=24, MAX_VERIFY_B=8, KV_TOTAL_SPLITS=65)
-constexpr size_t SPLIT_MD_ELEMS = (size_t)NUM_HEADS * 8 * KV_TOTAL_SPLITS; // 12480
-constexpr size_t SPLIT_M_OFF = 0;
-constexpr size_t SPLIT_D_OFF = SPLIT_MD_ELEMS;
-constexpr size_t SPLIT_O_OFF = 2 * SPLIT_MD_ELEMS; // 24960
-constexpr size_t SPLIT_BUF_FLOATS = SPLIT_O_OFF + SPLIT_MD_ELEMS * HEAD_DIM; // 1622400
+// Split-K attention partial-buffer layout. The split count is a runtime value
+// (choose_kv_split_k), so the stride over splits is too. One slot per
+// (query head, batch row) per split:
+//   idx = (h * MAX_VERIFY_B + b) * total_splits + split_slot
+// Slot `split_slot` is the KV chunk a bulk/local CTA owns:
+//   bulk splits      -> [0, split_k)
+//   local/tail splits-> [split_k, split_k + KV_LOCAL_SPLITS)
+// Region order: all m, then all d, then all o (o has the HEAD_DIM stride).
+struct SplitBufLayout {
+    int split_k;
+    int total_splits;
+    size_t m_off;
+    size_t d_off;
+    size_t o_off;
+};
+
+__host__ __device__ __forceinline__ SplitBufLayout split_layout(int split_k) {
+    SplitBufLayout l;
+    l.split_k = split_k;
+    l.total_splits = split_k + KV_LOCAL_SPLITS;
+    const size_t md = (size_t)NUM_HEADS * 8 * (size_t)l.total_splits; // 8 == MAX_VERIFY_B
+    l.m_off = 0;
+    l.d_off = md;
+    l.o_off = 2 * md;
+    return l;
+}
 
 // Store one 128-dim KV head using 128 threads (tid = 0..127, 4 warps, caller provides sm[4]).
 // KV_FMT: 0 = BF16, 1 = FP8 (E4M3 + per-head half scale), 2 = Q4 ([-7..7]+7 + group-64 half scale).
@@ -430,7 +450,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     const __half* __restrict__ v_scale,
     int kv_cap,
     int kvh, int split_slot, int t_start, int t_end,
-    float* __restrict__ split_buf) {
+    int split_k, float* __restrict__ split_buf) {
     constexpr int NM = (Q_CNT > 16) ? 2 : 1;
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -440,16 +460,17 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     int slice = warp & 1;  // 0..1 (2 warps split TILE_T=32 into 16 tokens each!)
     int m_tile = warp >> 1;// 0 (or 1 when NM==2)
 
-    float* s_m_out = split_buf + SPLIT_M_OFF;
-    float* s_d_out = split_buf + SPLIT_D_OFF;
-    float* s_o_out = split_buf + SPLIT_O_OFF;
+    const SplitBufLayout sl = split_layout(split_k);
+    float* s_m_out = split_buf + sl.m_off;
+    float* s_d_out = split_buf + sl.d_off;
+    float* s_o_out = split_buf + sl.o_off;
 
     if (t_start >= t_end) {
         if (tid < Q_CNT) {
             int gqa = tid % GQA_RATIO;
             int b = tid / GQA_RATIO;
             int h = kvh * GQA_RATIO + gqa;
-            int idx = (h * 8 + b) * KV_TOTAL_SPLITS + split_slot;
+            int idx = (h * 8 + b) * sl.total_splits + split_slot;
             s_m_out[idx] = -1e30f;
             s_d_out[idx] = 0.0f;
         }
@@ -661,7 +682,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
                 int gqa = q_glob % GQA_RATIO;
                 int b = q_glob / GQA_RATIO;
                 int h = kvh * GQA_RATIO + gqa;
-                int idx = (h * 8 + b) * KV_TOTAL_SPLITS + split_slot;
+                int idx = (h * 8 + b) * sl.total_splits + split_slot;
                 float gm = fmaxf(smem.red.m[qi][0], smem.red.m[qi][1]);
                 float gd = 0.0f, go = 0.0f;
                 if (smem.red.d[qi][0] > 0.0f) {

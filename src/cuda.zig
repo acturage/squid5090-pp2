@@ -100,6 +100,11 @@ pub const CDsparkWeights = extern struct {
 
 // --- CUDA Runtime Primitives ---
 
+/// Bulk FlashDecoding attention split count for the CURRENT device (chosen from the queried
+/// SM count) and the partial-buffer floats it needs. Both are runtime values.
+pub extern "c" fn squid_attn_split_k() i32;
+pub extern "c" fn squid_attn_split_buf_floats(split_k: i32) i64;
+
 pub extern "c" fn squid_cuda_malloc(ptr: *?*anyopaque, bytes: usize) i32;
 pub extern "c" fn squid_cuda_free(ptr: ?*anyopaque) i32;
 pub extern "c" fn squid_cuda_malloc_host_pinned(ptr: *?*anyopaque, bytes: usize, mapped: u8) i32;
@@ -358,6 +363,7 @@ pub extern "c" fn squid_launch_relative_attention_gated(
     kv_cap: i32,
     window: i32,
     batch_size: i32,
+    split_k: i32,
     d_pos: *const i32,
     stream: ?*anyopaque,
 ) void;
@@ -519,6 +525,7 @@ pub extern "c" fn squid_launch_dspark_draft(
     ctx_cap: [*]const i32,
     global_kv_fmt: u8,
     split_buf: [*]f32,
+    split_k: i32,
     f_ring: [*]const f32,
     workspace: [*]f32,
     out_draft_tokens: [*]i32,

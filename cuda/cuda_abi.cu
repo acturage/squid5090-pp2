@@ -722,12 +722,30 @@ void squid_launch_mega_local_sconv_prep_store(
 void squid_launch_relative_attention_gated(
     const float* qrgs, const void* rel_proj, const void* k_cache, const void* v_cache,
     const void* k_scale, const void* v_scale, uint8_t kv_fmt, float* split_buf,
-    float* out_gated, void* out_gated_h, int32_t kv_cap, int32_t window, int32_t B, const int32_t* d_pos, void* stream) {
+    float* out_gated, void* out_gated_h, int32_t kv_cap, int32_t window, int32_t B,
+    int32_t split_k, const int32_t* d_pos, void* stream) {
     launch_relative_attention_gated(
         qrgs, static_cast<const __nv_bfloat16*>(rel_proj), k_cache, v_cache,
         static_cast<const __half*>(k_scale), static_cast<const __half*>(v_scale),
         static_cast<KVFormat>(kv_fmt), split_buf, out_gated, static_cast<__half*>(out_gated_h),
-        kv_cap, window, B, d_pos, static_cast<cudaStream_t>(stream));
+        kv_cap, window, B, split_k, d_pos, static_cast<cudaStream_t>(stream));
+}
+
+// Bulk attention split count for the CURRENT device: the number of KV chunks the bulk
+// FlashDecoding kernel splits its token range into. It is a runtime value (chosen from the
+// queried SM count), so both the launch geometry and the partial-buffer size follow it.
+int32_t squid_attn_split_k() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int sm_count = 0;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
+    return (int32_t)choose_kv_split_k(sm_count);
+}
+
+// Floats the split_buf arena must reserve for `split_k` (0 signals a bad query).
+int64_t squid_attn_split_buf_floats(int32_t split_k) {
+    if (split_k <= 0 || split_k > KV_SPLIT_K_MAX) return 0;
+    return (int64_t)split_buf_floats_for(split_k);
 }
 
 void squid_launch_mega_attn_post_mlp_in(
@@ -824,7 +842,7 @@ void squid_launch_dspark_draft(
     const void* embed, const void* embed_norm, const CDsparkWeights* dw_in,
     const int32_t* d_anchor_token, const int32_t* d_pos, int32_t num_drafts,
     void* const* ctx_k, void* const* ctx_v, const void* const* ctx_ks, const void* const* ctx_vs,
-    const int32_t* ctx_cap, uint8_t global_kv_fmt, float* split_buf,
+    const int32_t* ctx_cap, uint8_t global_kv_fmt, float* split_buf, int32_t split_k,
     const float* f_ring, float* workspace, int32_t* out_draft_tokens, float* out_draft_conf, void* stream) {
     ModelWeights mw;
     mw.embed = const_cast<__nv_bfloat16*>(static_cast<const __nv_bfloat16*>(embed));
@@ -836,7 +854,7 @@ void squid_launch_dspark_draft(
     const __half* cvs[MTP_LAYERS] = {static_cast<const __half*>(ctx_vs[0]), static_cast<const __half*>(ctx_vs[1]), static_cast<const __half*>(ctx_vs[2])};
     int cap[MTP_LAYERS] = {ctx_cap[0], ctx_cap[1], ctx_cap[2]};
     launch_dspark_draft(mw, d_anchor_token, d_pos, num_drafts, ck, cv, cks, cvs, cap,
-                        static_cast<KVFormat>(global_kv_fmt), split_buf, f_ring, workspace,
+                        static_cast<KVFormat>(global_kv_fmt), split_buf, split_k, f_ring, workspace,
                         out_draft_tokens, out_draft_conf, static_cast<cudaStream_t>(stream));
 }
 

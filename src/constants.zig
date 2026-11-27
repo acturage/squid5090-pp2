@@ -47,7 +47,27 @@ pub const mtp_target_visits: [4]u32 = .{ 5, 23, 41, 48 };
 pub const kv_q4_group_size: u32 = 64;
 pub const kv_q4_groups_per_head: u32 = head_dim / kv_q4_group_size; // 2
 pub const kv_q4_scales_per_token: u32 = kv_head_count * kv_q4_groups_per_head; // 16
-pub const split_buffer_floats: u64 = 2_050_000;
+
+// FlashDecoding split-K partial buffer (cuda/config.hpp: split_buf_floats_for).
+//
+// The buffer holds one slot per (query head, batch row, KV split):
+//   * rows  = head_count (24) * mtp_block_size_max (8) -- 8 is MAX_VERIFY_B, the deepest
+//             batch row the merge kernel can index, so the row stride is fixed;
+//   * slots = kv_split_k (bulk) + kv_local_splits (local SWA / global tail), and
+//             kv_split_k is chosen at RUNTIME from the SM count (cuda.squid_attn_split_k),
+//             so the size is a function of it and not a constant;
+//   * each slot is m (1 float, online-softmax max) + d (1 float, denominator) +
+//     o (head_dim = 128 floats, unnormalised numerator) = 130 floats.
+// The old 2,050,000-float hard cap silently limited the total split count to 82 and
+// therefore blocked every retune (OPT-57); the size now follows the chosen count and the
+// C/Zig agreement is asserted once at init instead of being frozen at compile time.
+pub const kv_local_splits: u32 = 17; // cuda/config.hpp KV_LOCAL_SPLITS
+pub const split_slot_floats: u64 = 1 + 1 + head_dim; // 130, cuda/config.hpp SPLIT_SLOT_FLOATS
+pub const split_rows: u64 = head_count * mtp_block_size_max; // 24 * 8 = 192
+
+pub fn split_buffer_floats(total_splits: u64) u64 {
+    return split_rows * total_splits * split_slot_floats;
+}
 pub const dspark_workspace_floats: u64 = 2_000_000;
 
 pub const vram_alignment_bytes: u64 = 256;
