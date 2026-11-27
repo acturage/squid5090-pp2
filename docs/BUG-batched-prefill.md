@@ -39,17 +39,17 @@ alignment workaround (below) is a workaround or a coincidence.
 |---|---|
 | host | `iron`, 2x RTX 5060 Ti 16 GB (36 SMs each, cc 12.0, 32 MiB L2, 448 GB/s) |
 | driver / toolkit | 615.78.08 / CUDA 13.4 |
-| zig | 0.17.1 at `/home/iron/opt/zig-x86_64-linux-0.17.1/zig` |
-| model | `/home/iron/models/inkling-2-mini` (NVFP4, 19 GB) |
+| zig | 0.17.1 at `/home/user/opt/zig-x86_64-linux-0.17.1/zig` |
+| model | `/home/user/models/inkling-2-mini` (NVFP4, 19 GB) |
 | layout under test | `--pp2 --pp2-layout reverse` (6/12/6: GPU0 owns layers 6-17, GPU1 owns 0-5 and 18-23); 12:12 also affected |
 
 Binaries (do not overwrite):
 
 | purpose | path | commit |
 |---|---|---|
-| per-8 reference (PP2) | `/home/iron/scratch/feat_prefill-boundary/src/zig-out/bin/squid5090` | 7db543e |
-| batched, 256-aligned + gate | `/home/iron/scratch/diag_retreat/src/zig-out/bin/squid5090` | 0daed65 |
-| single-GPU reference | `/home/iron/scratch/p0-gpu-profile-ref/src/zig-out/bin/squid5090` | ad59ef8 |
+| per-8 reference (PP2) | `/home/user/scratch/feat_prefill-boundary/src/zig-out/bin/squid5090` | 7db543e |
+| batched, 256-aligned + gate | `/home/user/scratch/diag_retreat/src/zig-out/bin/squid5090` | 0daed65 |
+| single-GPU reference | `/home/user/scratch/p0-gpu-profile-ref/src/zig-out/bin/squid5090` | ad59ef8 |
 
 Branches: `feat/prefill-boundary` (batched port + boundary fix) and `diag/retreat-248`
 (alignment + gate) in `~/Projects/pp2-opt-wt/`.
@@ -71,7 +71,7 @@ for n in (4096,8192,16384,32768):
 Per-8 reference vs batched, both on the same binary:
 
 ```bash
-B=<batched binary>; M=/home/iron/models/inkling-2-mini
+B=<batched binary>; M=/home/user/models/inkling-2-mini
 C="--tokens-file /tmp/rnd16384.csv --prompt . --raw --mode nvfp4 --kv q4 --ctx 131072 \
    --mtp 0 --temp 0 --max-tokens 2 --embed-host --pp2 --pp2-layout reverse"
 

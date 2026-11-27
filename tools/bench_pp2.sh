@@ -2,11 +2,11 @@
 # a8-bench — measurement + correctness harness for the PP2 (2x RTX 5060 Ti) build.
 #
 # Driver side: runs on any box that can reach `iron` (the measurement host).
-# It never builds locally: source is rsynced to /home/iron/scratch/<branch>/src
+# It never builds locally: source is rsynced to /home/user/scratch/<branch>/src
 # and built there with iron's own zig + nvcc.
 #
 # Iron rules enforced here (OPT-PLAN.md:66-76):
-#   * nothing is written on iron outside /home/iron/scratch/<branch>/
+#   * nothing is written on iron outside /home/user/scratch/<branch>/
 #   * inkling-squid-pp2.service is never started/stopped/restarted
 #   * refuses to run if that unit is active, or if either GPU already has
 #     >= 1 GiB held by another process
@@ -14,7 +14,7 @@
 # usage: bench.sh <command> [options]
 #   matrix      print the run matrix (no ssh at all)
 #   preflight   guard + tool/version/disk/weights inventory on iron
-#   sync        rsync this tree -> iron:$SCRATCH/src (+ the remote runner)
+#   sync        rsync this tree -> gpu-host:$SCRATCH/src (+ the remote runner)
 #   build       zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda in $SCRATCH/src
 #   prepare     build the 1M needle-in-a-haystack token CSV on iron
 #   ref         build the pinned reference commit; record greedy reference tokens
@@ -46,15 +46,15 @@ HERE="$(dirname "$SELF")"
 REPO_ROOT="${REPO_ROOT:-$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null || echo "$HERE/../..")}"
 
 IRON_HOST="${IRON_HOST:-iron}"
-MODEL_DIR="${MODEL_DIR:-/home/iron/models/inkling-2-mini}"
-ZIG_REMOTE="${ZIG_REMOTE:-/home/iron/opt/zig-x86_64-linux-0.17.1/zig}"
+MODEL_DIR="${MODEL_DIR:-/home/user/models/inkling-2-mini}"
+ZIG_REMOTE="${ZIG_REMOTE:-/home/user/opt/zig-x86_64-linux-0.17.1/zig}"
 CUDA_REMOTE="${CUDA_REMOTE:-/opt/cuda}"
-NCU_REMOTE="${NCU_REMOTE:-/home/iron/opt/nsight-compute-2026.4/pkg/ncu}"
-NSYS_REMOTE="${NSYS_REMOTE:-/home/iron/opt/nsight-systems-2026.4/bin/nsys}"
+NCU_REMOTE="${NCU_REMOTE:-/home/user/opt/nsight-compute-2026.4/pkg/ncu}"
+NSYS_REMOTE="${NSYS_REMOTE:-/home/user/opt/nsight-systems-2026.4/bin/nsys}"
 
 BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/' '_')"
 COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-SCRATCH="/home/iron/scratch/${BRANCH}"
+SCRATCH="/home/user/scratch/${BRANCH}"
 REMOTE_BIN="$SCRATCH/src/zig-out/bin/squid5090"
 REF_COMMIT="ad59ef8"
 REF_BIN=""
@@ -575,7 +575,7 @@ echo '--- nvcc'; $CUDA_REMOTE/bin/nvcc --version | tail -2
 echo '--- nsys'; ls -l $NSYS_REMOTE 2>&1 || echo 'nsys: NOT INSTALLED'
 echo '--- ncu'; $NCU_REMOTE --version 2>&1 | head -3 || echo 'ncu: NOT INSTALLED'
 echo '--- weights'; du -sh $MODEL_DIR 2>&1; ls $MODEL_DIR | head -5
-echo '--- scratch'; mkdir -p $SCRATCH 2>/dev/null && df -h /home/iron | tail -1
+echo '--- scratch'; mkdir -p $SCRATCH 2>/dev/null && df -h /home/user | tail -1
 echo '--- bin'; ls -l $REMOTE_BIN 2>&1 || echo 'no build yet'"
   write_remote_runner
   log "matrix:"; BENCH_ENV=/dev/null BRANCH="$BRANCH" COMMIT="$COMMIT" OUT=/tmp/a8-bench OUT_DRY=1 \
@@ -767,8 +767,8 @@ cmd_profile() {
 # (a) nsys timeline of a 32-token generation.
 # nsys is NOT installed on iron (\`which nsys\` fails; nothing named nsys on the root fs).
 # User-local install keeps ssh read-only and matches the existing nsight-compute layout:
-#   scp NsightSystems-linux-public-2026.4.*.run iron:/home/iron/scratch/tools/
-#   ssh iron 'cd /home/iron/scratch/tools && sh NsightSystems-*.run --accept -- -b'
+#   scp NsightSystems-linux-public-2026.4.*.run gpu-host:/home/user/scratch/tools/
+#   ssh iron 'cd /home/user/scratch/tools && sh NsightSystems-*.run --accept -- -b'
 CUDA_VISIBLE_DEVICES=<uuid0>,<uuid1> LD_LIBRARY_PATH=/opt/cuda/lib \\
 $NSYS_REMOTE profile --force-overwrite true -o $OUT/nsys-32tok \\
   --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --stats=false \\

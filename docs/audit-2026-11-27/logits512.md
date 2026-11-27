@@ -1,7 +1,7 @@
 # 512-token prefill parity: which implementation is wrong, and where
 
 Host `iron` (2x RTX 5060 Ti 16 GiB, CUDA 13.4, zig 0.17.1), model
-`/home/iron/models/inkling-2-mini`, `--mode nvfp4 --kv auto (=fp8) --ctx 8192
+`/home/user/models/inkling-2-mini`, `--mode nvfp4 --kv auto (=fp8) --ctx 8192
 --mtp 0 --temp 0.0001 --top-p 1.0 --top-k 0 --max-tokens 1`, prompt
 `/tmp/pf512.csv` (128-id block repeated 4x).
 
@@ -186,15 +186,15 @@ PP2 batched, passes on single-GPU at the same chunk length).
   off `p0-gpu-profile`), audit dir `.audit/impl-logits512/`.
 - Scripts: `run_one.sh` (idle-gated, retrying runner), `dist_cmp.py` (KL/top-k
   matrix), `state_cmp.py` (per-visit state diff), `state_final.py`, `rowpat.py`.
-- Instrumented tree on iron: `/home/iron/scratch/logits512/inst` (committed
+- Instrumented tree on gpu-host: `/home/user/scratch/logits512/inst` (committed
   `feat/prefill-boundary` = 7db543e + `statedump.zig`; verified diff vs 7db543e
   is instrumentation only — the one functional-looking hunk is
   `SQUID_TC_CHUNK_ALIGN`, env-gated and unset in every run here).
 - Evidence checked into the repo: `.audit/impl-logits512/evidence/`
   (`dumps-and-distances.txt` = verbatim top-5/KL outputs for every run,
   `logs/` = full run logs incl. `[state]` lines, `st_*.txt` = per-visit hashes).
-- Raw dumps/logs: `/home/iron/scratch/logits512/work/{n512_*,n520_*,s512_*,s520_*,kv512_*}.{log,rows.bin,rows.idx,bin,idx}`.
-- Upstream `origin/main` 124afb8 was built (`/home/iron/scratch/logits512-upstream`,
+- Raw dumps/logs: `/home/user/scratch/logits512/work/{n512_*,n520_*,s512_*,s520_*,kv512_*}.{log,rows.bin,rows.idx,bin,idx}`.
+- Upstream `origin/main` 124afb8 was built (`/home/user/scratch/logits512-upstream`,
   `zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda`) but **cannot load on a
   16 GiB card**: `cudaErrorMemoryAllocation` at weight load in `--mode nvfp4` with
   both cards idle, six attempts. It is not usable as a third opinion here; the

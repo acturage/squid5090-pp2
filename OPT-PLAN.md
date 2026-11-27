@@ -77,8 +77,8 @@ default. MTP restoration and decode fusion resume afterwards.
   read-only references.
 - iron is the measurement host and it is LIVE — read-only ssh, never restart
   `inkling-squid-pp2.service`, never kill processes, never edit
-  `/home/iron/Projects/squid5090-pp2-reverse`. Builds on iron go in a copy under
-  `/home/iron/scratch/<branch>/`.
+  `/home/user/Projects/squid5090-pp2-reverse`. Builds on iron go in a copy under
+  `/home/user/scratch/<branch>/`.
 - One optimization per commit. Never combine five changes and report "faster".
 - Every perf number needs: command, ctx, mode, kv, mtp, temp, tokens, tok/s, parity result.
 - Audit output lives in `.audit/<task>/` — nothing else writes there.

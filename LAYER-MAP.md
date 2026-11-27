@@ -2,7 +2,7 @@
 
 Both sessions were arguing about whether the split is 0-based or 1-based. It is settled: the
 physical layer map is 0-based, and the only 1-based tensor family is `attn_queries`. Verified
-on iron against `/home/iron/models/inkling-2-mini/{config.json,model.safetensors.index.json}`
+on iron against `/home/user/models/inkling-2-mini/{config.json,model.safetensors.index.json}`
 and in this fork at `ad59ef8`.
 
 ## Tensors

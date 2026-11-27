@@ -5,9 +5,9 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=${1:-"$ROOT/../squid5090-pp2-release"}
-ZIG=${ZIG:-/home/iron/opt/zig-x86_64-linux-0.17.1/zig}
-MODEL_DIR=${MODEL_DIR:-/home/iron/models/inkling-2-mini}
-BASELINE_BIN=${BASELINE_BIN:-/home/iron/Projects/squid5090/bin/squid5090-3ee093c}
+ZIG=${ZIG:-/home/user/opt/zig-x86_64-linux-0.17.1/zig}
+MODEL_DIR=${MODEL_DIR:-/home/user/models/inkling-2-mini}
+BASELINE_BIN=${BASELINE_BIN:-/home/user/Projects/squid5090/bin/squid5090-3ee093c}
 
 if [ ! -x "$ZIG" ]; then
     echo "Zig not found: $ZIG" >&2

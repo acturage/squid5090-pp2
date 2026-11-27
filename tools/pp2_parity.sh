@@ -3,9 +3,9 @@
 # Usage: tools/pp2_parity.sh [MODEL_DIR] [BASELINE_BIN] [PP2_BIN]
 set -eu
 
-MODEL_DIR=${1:-/home/iron/models/inkling-2-mini}
-BASELINE_BIN=${2:-/home/iron/Projects/squid5090/bin/squid5090-3ee093c}
-PP2_BIN=${3:-/home/iron/Projects/squid5090-pp2/zig-out/bin/squid5090}
+MODEL_DIR=${1:-/home/user/models/inkling-2-mini}
+BASELINE_BIN=${2:-/home/user/Projects/squid5090/bin/squid5090-3ee093c}
+PP2_BIN=${3:-/home/user/Projects/squid5090-pp2/zig-out/bin/squid5090}
 
 PROMPT='Write a Python function that returns the nth Fibonacci number.'
 COMMON="--mode nvfp4 --kv q4 --ctx 32768 --mtp 0 --temp 0 --max-tokens 64 --embed-host"

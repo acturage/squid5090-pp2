@@ -104,9 +104,9 @@
     "file": "BASELINE.md",
     "line": 63,
     "current": "Context: PP2-1M.md / SOURCE-INFO record 114.66 (baseline) / 113.36 (eager PP2) / 113.58 (graph PP2) tok/s for 512 generated tokens at 32k.",
-    "change": "Commit a results file (runs.jsonl as produced by .audit/a8-bench/bench.sh, one row per process run with git_commit/branch/cmd/peak VRAM/parity) and cite it instead of a phantom path. The 114.66/113.36/113.58 triple exists only in the ad59ef8 commit body; `find /home/iron -iname '*SOURCE*INFO*'` returns nothing and PP2-1M.md contains none of those numbers.",
+    "change": "Commit a results file (runs.jsonl as produced by .audit/a8-bench/bench.sh, one row per process run with git_commit/branch/cmd/peak VRAM/parity) and cite it instead of a phantom path. The 114.66/113.36/113.58 triple exists only in the ad59ef8 commit body; `find /home/user -iname '*SOURCE*INFO*'` returns nothing and PP2-1M.md contains none of those numbers.",
     "priority": "P1",
-    "evidence": "BASELINE.md:63-65; PP2-1M.md:17-26 (no throughput figures); /home/iron/Projects/squid5090-pp2-release/*.md (no throughput figures); `git log -1 --format=%B ad59ef8`.",
+    "evidence": "BASELINE.md:63-65; PP2-1M.md:17-26 (no throughput figures); /home/user/Projects/squid5090-pp2-release/*.md (no throughput figures); `git log -1 --format=%B ad59ef8`.",
     "confidence": "high"
   },
   {
@@ -126,9 +126,9 @@
     "file": "/proc/driver/nvidia/params",
     "line": 17,
     "current": "RmProfilingAdminOnly: 1  -- a user-level `ncu --query-metrics ...` on iron returns ERR_NVGPUCTRPERM; nsys is not installed anywhere on the root fs",
-    "change": "Decide the policy explicitly: either (a) a maintenance window where a human runs ncu under sudo (as the November audit did — its ncu-*.csv are root-owned), or (b) set RmProfilingAdminOnly=0 in the nvidia module config + reload and grant CAP_SYS_ADMIN to the ncu binary so an unprivileged run works. Separately install Nsight Systems user-locally under /home/iron/scratch/tools (nsys --trace=cuda does not need perf counters) for timelines.",
+    "change": "Decide the policy explicitly: either (a) a maintenance window where a human runs ncu under sudo (as the November audit did — its ncu-*.csv are root-owned), or (b) set RmProfilingAdminOnly=0 in the nvidia module config + reload and grant CAP_SYS_ADMIN to the ncu binary so an unprivileged run works. Separately install Nsight Systems user-locally under /home/user/scratch/tools (nsys --trace=cuda does not need perf counters) for timelines.",
     "priority": "P1",
-    "evidence": "verified on iron: `/home/iron/opt/nsight-compute-2026.4/pkg/ncu --query-metrics-mode suffix --metrics sm__pipe_tensor` -> ERR_NVGPUCTRPERM; grep RmProfilingAdminOnly /proc/driver/nvidia/params -> 17:1; `which nsys` and `find / -name 'nsys*'` empty; /home/iron/.bash_history contains 'sudo bash /home/iron/inkling-audit-20261126/profile_l2.sh'.",
+    "evidence": "verified on gpu-host: `/home/user/opt/nsight-compute-2026.4/pkg/ncu --query-metrics-mode suffix --metrics sm__pipe_tensor` -> ERR_NVGPUCTRPERM; grep RmProfilingAdminOnly /proc/driver/nvidia/params -> 17:1; `which nsys` and `find / -name 'nsys*'` empty; /home/user/.bash_history contains 'sudo bash /home/user/inkling-audit-20261126/profile_l2.sh'.",
     "confidence": "high"
   },
   {
@@ -158,8 +158,8 @@
     "title": "The parity oracle is a 16 GiB-incompatible single-GPU binary, so 1M parity has no definition",
     "file": "tools/pp2_parity.sh",
     "line": 7,
-    "current": "BASELINE_BIN=${2:-/home/iron/Projects/squid5090/bin/squid5090-3ee093c}",
-    "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/iron/scratch/ref-ad59ef8/src, build, record TOKENS per layout.",
+    "current": "BASELINE_BIN=${2:-/home/user/Projects/squid5090/bin/squid5090-3ee093c}",
+    "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/user/scratch/ref-ad59ef8/src, build, record TOKENS per layout.",
     "priority": "P2",
     "evidence": "single-GPU 1M needs 23.2 GiB on one card (README.md:26) and iron has 16,311 MiB per card; PP2-1M.md:22-25 records parity only at 32k-64k.",
     "confidence": "high"

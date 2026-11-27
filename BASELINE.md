@@ -30,8 +30,8 @@ Consequences that matter for kernel work:
 
 Build (iron, scratch copy — never the live tree):
 
-    rsync -a --exclude .git --exclude zig-out --exclude .zig-cache ./ iron:/home/iron/scratch/<name>/
-    ssh iron 'cd /home/iron/scratch/<name> && /home/iron/opt/zig-x86_64-linux-0.17.1/zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda'
+    rsync -a --exclude .git --exclude zig-out --exclude .zig-cache ./ gpu-host:/home/user/scratch/<name>/
+    ssh iron 'cd /home/user/scratch/<name> && /home/user/opt/zig-x86_64-linux-0.17.1/zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda'
 
 Hardware probe (no VRAM, works while the box is busy):
 
@@ -39,7 +39,7 @@ Hardware probe (no VRAM, works while the box is busy):
 
 ## Baseline throughput, branch `p0-gpu-profile` (main + device probe only)
 
-    squid5090 generate /home/iron/models/inkling-2-mini \
+    squid5090 generate /home/user/models/inkling-2-mini \
       --prompt "Write a detailed Python implementation of an LRU cache with a doubly linked list and a hash map." \
       --mode nvfp4 --kv q4 --ctx 32768 --mtp 0 --temp 0 --max-tokens 32 \
       --embed-host --pp2 --pp2-layout reverse
@@ -67,7 +67,7 @@ overhead per token, so 112.84 is consistent with no regression.
 ## Iron's state at fork time
 
 - `inkling-squid-pp2.service`: inactive.
-- Live tree `/home/iron/Projects/squid5090-pp2-reverse` at ad59ef8 **plus uncommitted**
+- Live tree `/home/user/Projects/squid5090-pp2-reverse` at ad59ef8 **plus uncommitted**
   changes to `cuda/kernels_prefill.cu`, `src/engine.zig`, `src/pp2_engine.zig`
   (the batched-prefill port) — frozen here as branch `wip-iron-live`.
 - That uncommitted port **fails**: `peer_copy failed rc=1 dst_dev=1 src_dev=0 bytes=18432`

@@ -40,7 +40,7 @@ Everything else below is the detail behind `bench.sh`.
 ### 1.1 `bench` — multi-run median decode (`src/main.zig:379-440`)
 
 ```sh
-./zig-out/bin/squid5090 bench /home/iron/models/inkling-2-mini \
+./zig-out/bin/squid5090 bench /home/user/models/inkling-2-mini \
   --prompt "Write a Python LRU cache with tests." \
   --mode nvfp4 --kv q4 --ctx 32768 --mtp 0 --temp 0 --top-p 0.95 --top-k 0 \
   --max-tokens 512 --runs 3 --embed-host --pp2 --pp2-layout reverse
@@ -61,7 +61,7 @@ Everything else below is the detail behind `bench.sh`.
 ### 1.2 `generate` — one shot, the timing line the harness parses (`src/main.zig:360-377`)
 
 ```sh
-./zig-out/bin/squid5090 generate /home/iron/models/inkling-2-mini \
+./zig-out/bin/squid5090 generate /home/user/models/inkling-2-mini \
   --prompt "Write a Python LRU cache with tests." --raw \
   --mode nvfp4 --kv q4 --ctx 32768 --mtp 0 --temp 0 --max-tokens 512 \
   --embed-host --pp2 --pp2-layout reverse [--no-graph]
@@ -81,12 +81,12 @@ plus `TOKENS: <csv>` (`:374`) and, when a tokenizer was loaded, a decoded dump (
 
 `generate` is preferred over `bench` for the harness because it (a) reports prefill for *every* run and (b) does
 not double-prefill (see 1.1 warmup). Cost: weights reload each invocation (~5.8 s at 1M allocation,
-`/home/iron/inkling-audit-20261126/bench-base-512.txt:4`).
+`/home/user/inkling-audit-20261126/bench-base-512.txt:4`).
 
 ### 1.3 `longctx` — synthetic position ladder, single-GPU only (`src/main.zig:337-355`)
 
 ```sh
-./zig-out/bin/squid5090 longctx /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576
+./zig-out/bin/squid5090 longctx /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576
 ```
 
 Iterates `{1024, 16384, 32768, 65536, 131072, 262144, 393216, 524288, 786432, 1048000}` (`:338`), skips any
@@ -99,7 +99,7 @@ scaling tool at all.
 ### 1.4 `tokenize` — no GPU, usable as the prompt builder (`src/main.zig:157-183`)
 
 ```sh
-./zig-out/bin/squid5090 tokenize /home/iron/models/inkling-2-mini --prompt "<TEXT>" [--raw]
+./zig-out/bin/squid5090 tokenize /home/user/models/inkling-2-mini --prompt "<TEXT>" [--raw]
 ```
 
 Prints `[tokenize] count=N encode_us=…` and `IDS: <csv>`. It returns before any CUDA init (`:182`), so it is safe
@@ -110,9 +110,9 @@ chunks.
 
 ```sh
 tools/pp2_parity.sh [MODEL_DIR] [BASELINE_BIN] [PP2_BIN]
-# defaults: /home/iron/models/inkling-2-mini
-#           /home/iron/Projects/squid5090/bin/squid5090-3ee093c   (frozen single-GPU binary)
-#           /home/iron/Projects/squid5090-pp2/zig-out/bin/squid5090
+# defaults: /home/user/models/inkling-2-mini
+#           /home/user/Projects/squid5090/bin/squid5090-3ee093c   (frozen single-GPU binary)
+#           /home/user/Projects/squid5090-pp2/zig-out/bin/squid5090
 ```
 
 It runs the *same* greedy config on both binaries —
@@ -164,11 +164,11 @@ only, and `PP2-1M.md:33-34` explicitly says filled 1M context speed is unmeasure
 | F8 | `prompt_len >= ctx` returns zeroed stats with exit 0 | `src/pp2_engine.zig:444` |
 | F9 | CLI token buffer caps the prompt at 1,048,576 ids | `src/main.zig:15`, `:210` |
 | F10 | PP2 logs no VRAM accounting (no weight/runtime GiB line of its own) | only line printed is `src/pp2_engine.zig:123`; per-device `[engine] Initialized … runtime VRAM=…` comes from `src/engine.zig:510-514` |
-| F11 | `nvidia-smi` is the only source of peak VRAM; the service unit pins `CUDA_VISIBLE_DEVICES=GPU-0a7f…,GPU-9e05…`, i.e. **CUDA0 = physical index 1** | `systemd/inkling-squid-pp2.service:9`; verified on iron: index 0 = `GPU-9e05417a…`, index 1 = `GPU-0a7f3caa…` |
+| F11 | `nvidia-smi` is the only source of peak VRAM; the service unit pins `CUDA_VISIBLE_DEVICES=GPU-0a7f…,GPU-9e05…`, i.e. **CUDA0 = physical index 1** | `systemd/inkling-squid-pp2.service:9`; verified on gpu-host: index 0 = `GPU-9e05417a…`, index 1 = `GPU-0a7f3caa…` |
 | F12 | 1M peak on the **reverse** layout is 14,404 MiB on the middle-layer card | `ad59ef8` commit body (“heavy GPU-0a at 14,404 MiB, light GPU-9e plus desktop at 10,453 MiB of 16,311 MiB each”) |
 | F13 | 1M peak on **12/12** is 12.2/12.7 GiB — the number `PP2-1M.md:17` publishes | `0897da5` commit body |
-| F14 | Clocks are not locked, persistence mode is off; idle SM clock is 240 MHz vs 3,150 MHz max | verified on iron: `nvidia-smi -q` → `Persistence Mode: Disabled`, `clocks.current.sm 240 MHz`, `clocks.max.sm 3150 MHz`, power limit 180 W |
-| F15 | `ncu` exists but is admin-only: `RmProfilingAdminOnly: 1`; a user run returns `ERR_NVGPUCTRPERM` | `/proc/driver/nvidia/params`; `ncu --query-metrics …` on iron; earlier CSVs are root-owned (`/home/iron/inkling-audit-20261126/ncu-*.csv`) |
+| F14 | Clocks are not locked, persistence mode is off; idle SM clock is 240 MHz vs 3,150 MHz max | verified on gpu-host: `nvidia-smi -q` → `Persistence Mode: Disabled`, `clocks.current.sm 240 MHz`, `clocks.max.sm 3150 MHz`, power limit 180 W |
+| F15 | `ncu` exists but is admin-only: `RmProfilingAdminOnly: 1`; a user run returns `ERR_NVGPUCTRPERM` | `/proc/driver/nvidia/params`; `ncu --query-metrics …` on iron; earlier CSVs are root-owned (`/home/user/inkling-audit-20261126/ncu-*.csv`) |
 | F16 | `nsys` is not installed anywhere on iron | `which nsys` fails; `find / -name 'nsys*'` empty; `/opt` holds only `cuda` and `superwhisper` |
 | F17 | `wip-iron-live`'s batched prefill **panics** on the first cross-device transfer | `BASELINE.md:73-76` (`peer_copy failed rc=1 … panic at src/pp2_engine.zig:888`) |
 
@@ -244,11 +244,11 @@ At stop, the max per UUID is reduced with awk and then mapped to logical `gpu0`/
 ### 3.4 Parity against a stored reference from `main`
 
 * `bench.sh ref` exports the pinned commit (`--ref-commit`, default `ad59ef8`) with `git archive` into
-  `/home/iron/scratch/ref-ad59ef8/src`, builds it there, and records greedy streams
+  `/home/user/scratch/ref-ad59ef8/src`, builds it there, and records greedy streams
   (`--temp 0 --kv q4 --ctx 4096 --max-tokens 128 --pp2 --no-graph`) into `.audit/a8-bench/refs/`.
 * Each run compares the **first 128 ids** of its stream with the reference for its (class, layout); a 512-token
   A run therefore gates prefix parity and, via `extra.tokens_sha1`, determinism across repeats.
-* Why not the single-GPU binary: `tools/pp2_parity.sh:7` points at `/home/iron/Projects/squid5090/bin/squid5090-3ee093c`,
+* Why not the single-GPU binary: `tools/pp2_parity.sh:7` points at `/home/user/Projects/squid5090/bin/squid5090-3ee093c`,
   which needs 23.2 GiB for 1M on one card (`README.md:26`) and cannot run on a 16 GiB card. `ref` therefore pins **PP2 `main`**
   as the oracle, which is also what the programme's "no regression" claim actually means.
 * `--parity-1m` additionally records a 1M reference (8 greedy tokens, `--no-graph`). It costs a full 1M prefill
@@ -275,35 +275,35 @@ on the bench box (chromium holding 1.4 GiB) the same code exits 1 with
 
 ### 3.6 Where it runs, and the exact command shapes
 
-Nothing is written on iron outside `/home/iron/scratch/<branch>/` (`OPT-PLAN.md:70-73`). `<branch>` is the
+Nothing is written on iron outside `/home/user/scratch/<branch>/` (`OPT-PLAN.md:70-73`). `<branch>` is the
 sanitised `git rev-parse --abbrev-ref HEAD`, so a `p0-*` branch and `main` never share a build directory.
 
 ```sh
 # 1. push source (no .git, no .audit, no build outputs)
 rsync -a --delete --exclude=.git --exclude=.audit --exclude=zig-out \
       --exclude=.zig-cache --exclude=.zig-global-cache \
-      "$REPO_ROOT/" iron:/home/iron/scratch/<branch>/src/
+      "$REPO_ROOT/" gpu-host:/home/user/scratch/<branch>/src/
 
 # 2. push the remote runner (generated from the heredoc inside bench.sh)
-rsync -a .work/bench_remote.sh iron:/home/iron/scratch/<branch>/bench_remote.sh
+rsync -a .work/bench_remote.sh gpu-host:/home/user/scratch/<branch>/bench_remote.sh
 
 # 3. build on iron, in scratch only, with iron's own toolchain and a scratch-local cache
-ssh iron 'cd /home/iron/scratch/<branch>/src && \
-  /home/iron/opt/zig-x86_64-linux-0.17.1/zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda \
-    --cache-dir /home/iron/scratch/<branch>/.zig-cache \
-    --global-cache-dir /home/iron/scratch/<branch>/.zig-global-cache'
+ssh iron 'cd /home/user/scratch/<branch>/src && \
+  /home/user/opt/zig-x86_64-linux-0.17.1/zig build -Doptimize=ReleaseFast -Dcuda-path=/opt/cuda \
+    --cache-dir /home/user/scratch/<branch>/.zig-cache \
+    --global-cache-dir /home/user/scratch/<branch>/.zig-global-cache'
 
 # 4. ship config + prompt payload + reference tokens (scp shape for single files)
-scp .work/bench.env            iron:/home/iron/scratch/<branch>/results/<ts>/bench.env
-scp results/<ts>/prompts/ids.csv iron:/home/iron/scratch/<branch>/results/<ts>/prompts/ids.csv
-rsync -a .audit/a8-bench/refs/ iron:/home/iron/scratch/<branch>/results/<ts>/refs/
+scp .work/bench.env            gpu-host:/home/user/scratch/<branch>/results/<ts>/bench.env
+scp results/<ts>/prompts/ids.csv gpu-host:/home/user/scratch/<branch>/results/<ts>/prompts/ids.csv
+rsync -a .audit/a8-bench/refs/ gpu-host:/home/user/scratch/<branch>/results/<ts>/refs/
 
 # 5. run (single ssh, everything else happens on iron; hours-long runs survive nothing — keep the driver in tmux)
-ssh iron 'BENCH_ENV=/home/iron/scratch/<branch>/results/<ts>/bench.env \
-          bash /home/iron/scratch/<branch>/bench_remote.sh'
+ssh iron 'BENCH_ENV=/home/user/scratch/<branch>/results/<ts>/bench.env \
+          bash /home/user/scratch/<branch>/bench_remote.sh'
 
 # 6. pull results and summarise
-rsync -a iron:/home/iron/scratch/<branch>/results/<ts>/ .audit/a8-bench/results/<ts>/
+rsync -a gpu-host:/home/user/scratch/<branch>/results/<ts>/ .audit/a8-bench/results/<ts>/
 .audit/a8-bench/bench.sh summarize --dir .audit/a8-bench/results/<ts>
 ```
 
@@ -351,7 +351,7 @@ which: no ncu in (…)
 ```
 
 * **`nsys`: not installed** anywhere on the root fs (`find / -name 'nsys*'` → empty).
-* **`ncu`: installed, off-PATH** at `/home/iron/opt/nsight-compute-2026.4/pkg/ncu`, v2026.4.0.0 (GB206
+* **`ncu`: installed, off-PATH** at `/home/user/opt/nsight-compute-2026.4/pkg/ncu`, v2026.4.0.0 (GB206
   supported). It is **admin-only**: `/proc/driver/nvidia/params` has `RmProfilingAdminOnly: 1`, and even
   `ncu --query-metrics …` as user `iron` returns `ERR_NVGPUCTRPERM`. The November audit's `ncu-*.csv` are
   root-owned because it ran `sudo bash profile_l2.sh`. **Profiling therefore needs sudo, which is outside the
@@ -362,17 +362,17 @@ which: no ncu in (…)
 `nsys` must first be installed user-locally (mirroring the existing `nsight-compute` layout, nothing global):
 
 ```sh
-scp NsightSystems-linux-public-2026.4.*.run iron:/home/iron/scratch/tools/
-ssh iron 'cd /home/iron/scratch/tools && sh NsightSystems-*.run --accept -- -b'
-# -> /home/iron/scratch/tools/nsight-systems-2026.4/bin/nsys
+scp NsightSystems-linux-public-2026.4.*.run gpu-host:/home/user/scratch/tools/
+ssh iron 'cd /home/user/scratch/tools && sh NsightSystems-*.run --accept -- -b'
+# -> /home/user/scratch/tools/nsight-systems-2026.4/bin/nsys
 ```
 
 ```sh
 CUDA_VISIBLE_DEVICES=GPU-0a7f…,GPU-9e05… LD_LIBRARY_PATH=/opt/cuda/lib \
-NSYS=/home/iron/scratch/tools/nsight-systems-2026.4/bin/nsys
+NSYS=/home/user/scratch/tools/nsight-systems-2026.4/bin/nsys
 $NSYS profile --force-overwrite true -o nsys-32tok \
   --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --stats=false \
-  /home/iron/scratch/<branch>/src/zig-out/bin/squid5090 generate /home/iron/models/inkling-2-mini \
+  /home/user/scratch/<branch>/src/zig-out/bin/squid5090 generate /home/user/models/inkling-2-mini \
     --prompt "Write a Python LRU cache with tests." --raw \
     --mode nvfp4 --kv q4 --ctx 4096 --mtp 0 --temp 0 --max-tokens 32 \
     --embed-host --pp2 --pp2-layout reverse
@@ -389,7 +389,7 @@ GPU activity rows and `CUDA memcpy PtoP` — reverse layout has 2 ownership tran
 ### 4.2 (b) ncu per-kernel metrics for the top-5 kernels
 
 ```sh
-NCU=/home/iron/opt/nsight-compute-2026.4/pkg/ncu
+NCU=/home/user/opt/nsight-compute-2026.4/pkg/ncu
 # step 1 - rank (basic = 230 metrics)
 $NCU --set basic --launch-count 40 --cache-control none --clock-control none --csv --page raw -o ncu-basic \
   <BIN> generate <MODEL> --prompt "Write a Python LRU cache with tests." --raw \
@@ -435,7 +435,7 @@ static (§4.3); achieved occupancy = `sm__warps_active.avg.pct_of_peak_sustained
 (`basic` 230, `detailed` 1,151, `pmsampling` 1,371, `roofline` 6,783). At ~30 replay passes per launch that is
 minutes per launch and a re-executed kernel each pass — for 5 kernels × 48 visits it is a day, and it destroys
 inter-kernel L2 state (`--cache-control all` is the default; the November audit deliberately used
-`--cache-control none`, `/home/iron/inkling-audit-20261126/profile_l2_min.sh:14-20`). Use the 17-metric list, or
+`--cache-control none`, `/home/user/inkling-audit-20261126/profile_l2_min.sh:14-20`). Use the 17-metric list, or
 `--set detailed` on one kernel if you need the full memory tables.
 
 Two more caveats: `--devices 0` restricts collection to CUDA0 (the 36-visit graph segment) — otherwise ncu
@@ -445,7 +445,7 @@ take per-kernel numbers from `--no-graph` and all overlap questions from §4.1.
 ### 4.3 Static register/spill audit (no GPU, no sudo — run it every build)
 
 ```sh
-ssh iron '/opt/cuda/bin/cuobjdump -res-usage /home/iron/scratch/<branch>/src/zig-out/bin/squid5090' > res-usage.txt
+ssh iron '/opt/cuda/bin/cuobjdump -res-usage /home/user/scratch/<branch>/src/zig-out/bin/squid5090' > res-usage.txt
 grep -c 'LOCAL:0' res-usage.txt     # 368/368 meant zero spills for the 5060 audit
 ```
 
@@ -457,14 +457,14 @@ runs it automatically.
 ## 5. Baseline table (template + provenance)
 
 Every number below exists today; the empty rows are what A/B/C fill. **`SOURCE-INFO` does not exist** — neither in
-this repo nor anywhere under `/home/iron` (`find /home/iron -iname '*SOURCE*INFO*'` → nothing), even though
+this repo nor anywhere under `/home/user` (`find /home/user -iname '*SOURCE*INFO*'` → nothing), even though
 `BASELINE.md:63` cites it. The 114.66/113.36/113.58 triple lives only in the `ad59ef8` commit body.
 
 | # | config | ctx | gen tok | mode / kv | mtp | graph | median tok/s | peak VRAM | source (verbatim) |
 |---|---|---|---|---:|---|---:|---|---|---|
 | R1 | single 5090, upstream (reference ceiling) | 8K | 1024 | nvfp4/q4 | 7 | on | 589.5 (code), 332.5 (chat) | 15.6 GiB | `README.md:5`, `README.md:26` |
 | R2 | single 5090, `longctx` synthetic | 1M | — | nvfp4/q4 | 7 | on | 96.1 (B=4@dl=2.5), 45.0 (B=1) | 22.47 GiB | `PLAN.md:80` |
-| R3 | single 5060 Ti (one card) | 65K | 512 | nvfp4/q4 | 7 | on | 187.18 (min 187.16 / max 187.18) | 13.69+1.55 GiB | `/home/iron/inkling-audit-20261126/bench-base-512.txt` MEDIAN line |
+| R3 | single 5060 Ti (one card) | 65K | 512 | nvfp4/q4 | 7 | on | 187.18 (min 187.16 / max 187.18) | 13.69+1.55 GiB | `/home/user/inkling-audit-20261126/bench-base-512.txt` MEDIAN line |
 | R4 | single 5060 Ti | 65K | 128 | nvfp4/q4 | 0 | on | 115.20 | — | `…/mtp0-base.txt` run 1–3 lines |
 | B1 | PP2 12/12 (frozen single-GPU 5090 binary vs PP2) | 32K | 512 | nvfp4/q4 | 0 | off | **114.66** (baseline) / **113.36** (PP2 eager) | 14.9–15.1 GiB | `ad59ef8` commit body |
 | B2 | PP2 6/12/6 reverse, graph | 32K | 512 | nvfp4/q4 | 0 | on | **113.58** | 14,404 / 10,453 MiB at 1M load | `ad59ef8` commit body |

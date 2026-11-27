@@ -50,11 +50,11 @@ Then a summary:
 Commands (reverse 6/12/6, the service layout):
 
 ```sh
-ssh iron 'export LD_LIBRARY_PATH=/opt/cuda/lib; B=/home/iron/scratch/feat_longctx-pp2/src/zig-out/bin/squid5090
-  $B longctx /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 65536   --pp2 --pp2-layout reverse > lc_64k.log
-  $B longctx /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 262144  --pp2 --pp2-layout reverse > lc_256k.log
-  $B longctx /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 524288  --pp2 --pp2-layout reverse > lc_512k.log
-  $B longctx /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576 --pp2 --pp2-layout reverse > lc_1m_reverse.log'
+ssh iron 'export LD_LIBRARY_PATH=/opt/cuda/lib; B=/home/user/scratch/feat_longctx-pp2/src/zig-out/bin/squid5090
+  $B longctx /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 65536   --pp2 --pp2-layout reverse > lc_64k.log
+  $B longctx /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 262144  --pp2 --pp2-layout reverse > lc_256k.log
+  $B longctx /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 524288  --pp2 --pp2-layout reverse > lc_512k.log
+  $B longctx /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576 --pp2 --pp2-layout reverse > lc_1m_reverse.log'
 ```
 
 Same for the other layout: `--pp2-layout 12:12` -> `lc_1m_12-12.log`.
@@ -100,14 +100,14 @@ Exit code is 0 only when every marker hit **and** the KV population is complete.
 Commands:
 
 ```sh
-ssh iron 'export LD_LIBRARY_PATH=/opt/cuda/lib; B=/home/iron/scratch/feat_longctx-pp2/src/zig-out/bin/squid5090
-  $B recall /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 65536   --pp2 --pp2-layout reverse \
+ssh iron 'export LD_LIBRARY_PATH=/opt/cuda/lib; B=/home/user/scratch/feat_longctx-pp2/src/zig-out/bin/squid5090
+  $B recall /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 65536   --pp2 --pp2-layout reverse \
      --depths 1024,32768,63488 --markers-out mk_64k.jsonl  > rc_64k.log
-  $B recall /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 262144  --pp2 --pp2-layout reverse \
+  $B recall /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 262144  --pp2 --pp2-layout reverse \
      --depths 1024,65536,131072,261000 --markers-out mk_256k.jsonl > rc_256k.log
-  $B recall /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 524288  --pp2 --pp2-layout reverse \
+  $B recall /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 524288  --pp2 --pp2-layout reverse \
      --depths 1024,65536,262144,523000 --markers-out mk_512k.jsonl > rc_512k.log
-  $B recall /home/iron/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576 --pp2 --pp2-layout reverse \
+  $B recall /home/user/models/inkling-2-mini --mode nvfp4 --kv q4 --ctx 1048576 --pp2 --pp2-layout reverse \
      --depths 1024,65536,262144,524288,786432,1046528 --markers-out mk_1m.jsonl > rc_1m_reverse.log'
 ```
 

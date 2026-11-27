@@ -737,7 +737,7 @@
  },
  {
   "src": "a6-pdl-graphs",
-  "title": "No profiler on iron: nsys/ncu absent, so the graph no-op cannot be attributed without a CUPTI shim",
+  "title": "No profiler on gpu-host: nsys/ncu absent, so the graph no-op cannot be attributed without a CUPTI shim",
   "file": "cuda/cuda_abi.cu",
   "line": 470,
   "prio": "P1",
@@ -981,7 +981,7 @@
   "file": "tools/pp2_parity.sh",
   "line": 7,
   "prio": "P2",
-  "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/iron/"
+  "change": "Pin the oracle to a PP2 main build (ad59ef8) for parity above ~64k, and keep the single-GPU binary only for the 32k gate it can actually run. bench.sh ref does this: git archive ad59ef8 -> /home/user/"
  },
  {
   "src": "a8-bench",

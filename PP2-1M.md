@@ -37,15 +37,15 @@ headroom rather than ~3.6 GiB. The exact commands:
 
 ```sh
 # 12/12 -> 12.2 / 12.7 GiB
-./zig-out/bin/squid5090 serve /home/iron/models/inkling-2-mini \
-  --host 10.41.0.100 --port 8081 --model-name inkling2-squid \
+./zig-out/bin/squid5090 serve /home/user/models/inkling-2-mini \
+  --host 192.0.2.100 --port 8081 --model-name inkling2-squid \
   --mode nvfp4 --kv q4 --ctx 1048576 \
   --temp 0.0 --top-p 0.95 --top-k 0 \
   --embed-host --effort none --pp2 --no-graph
 
 # reverse 6/12/6 -> 14,404 MiB heavy / 10,453 MiB light
-./zig-out/bin/squid5090 serve /home/iron/models/inkling-2-mini \
-  --host 10.41.0.100 --port 8081 --model-name inkling2-squid \
+./zig-out/bin/squid5090 serve /home/user/models/inkling-2-mini \
+  --host 192.0.2.100 --port 8081 --model-name inkling2-squid \
   --mode nvfp4 --kv q4 --ctx 1048576 \
   --temp 0.0 --top-p 0.95 --top-k 0 \
   --embed-host --effort none --pp2 --pp2-layout reverse
@@ -86,7 +86,7 @@ From the source archive:
 
 ```sh
 cd squid5090-pp2
-/home/iron/opt/zig-x86_64-linux-0.17.1/zig build \
+/home/user/opt/zig-x86_64-linux-0.17.1/zig build \
   -Doptimize=ReleaseFast \
   -Dcuda-path=/opt/cuda
 ```
@@ -94,7 +94,7 @@ cd squid5090-pp2
 Run the gates:
 
 ```sh
-/home/iron/opt/zig-x86_64-linux-0.17.1/zig test src/pp2.zig
+/home/user/opt/zig-x86_64-linux-0.17.1/zig test src/pp2.zig
 tools/pp2_parity.sh
 ```
 
@@ -108,8 +108,8 @@ tools/pp2_parity.sh /path/to/model /path/to/baseline /path/to/pp2/squid5090
 ## Run the 1M server
 
 ```sh
-./zig-out/bin/squid5090 serve /home/iron/models/inkling-2-mini \
-  --host 10.41.0.100 --port 8081 \
+./zig-out/bin/squid5090 serve /home/user/models/inkling-2-mini \
+  --host 192.0.2.100 --port 8081 \
   --model-name inkling2-squid \
   --mode nvfp4 --kv q4 --ctx 1048576 \
   --temp 0.0 --top-p 0.95 --top-k 0 \
@@ -119,7 +119,7 @@ tools/pp2_parity.sh /path/to/model /path/to/baseline /path/to/pp2/squid5090
 Check the model list:
 
 ```sh
-curl -s http://10.41.0.100:8081/v1/models
+curl -s http://192.0.2.100:8081/v1/models
 ```
 
 Check both GPUs:
@@ -156,5 +156,5 @@ systemctl --user enable --now inkling-squid.service
 
 The original repository and binary remain untouched at:
 
-- `/home/iron/Projects/squid5090`
-- `/home/iron/Projects/squid5090/bin/squid5090-3ee093c`
+- `/home/user/Projects/squid5090`
+- `/home/user/Projects/squid5090/bin/squid5090-3ee093c`

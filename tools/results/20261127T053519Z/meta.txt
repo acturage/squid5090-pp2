@@ -1,5 +1,5 @@
 started_utc=2026-11-27T05:35:20Z
-branch=p0-gpu-profile commit=0744773 bin=/home/iron/scratch/p0-gpu-profile/src/zig-out/bin/squid5090
+branch=p0-gpu-profile commit=0744773 bin=/home/user/scratch/p0-gpu-profile/src/zig-out/bin/squid5090
 cvd=GPU-0a7f3caa-a00b-220d-633c-ea68bf3e1fa5,GPU-9e05417a-9d05-e76b-f98f-139cc0630b16
 0, GPU-9e05417a-9d05-e76b-f98f-139cc0630b16, NVIDIA GeForce RTX 5060 Ti, 347 MiB, 16311 MiB, 615.78.08, 3150 MHz, 180.00 W
 1, GPU-0a7f3caa-a00b-220d-633c-ea68bf3e1fa5, NVIDIA GeForce RTX 5060 Ti, 2 MiB, 16311 MiB, 615.78.08, 3150 MHz, 180.00 W

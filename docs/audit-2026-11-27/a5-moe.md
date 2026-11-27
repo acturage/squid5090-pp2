@@ -76,7 +76,7 @@ i.e. 3 per visit.
 | expert grouping (dead in decode) | `build_expert_groups_kernel` `:1321-1347` | `<<<1,1>>>` (`:1772`) | 40 regs / 512 B stack | 64-slot serial dedupe → `ExpertGroups` |
 
 The reg/smem figures are measured, not estimated:
-`ssh iron /opt/cuda/bin/cuobjdump --dump-resource-usage /home/iron/Projects/squid5090-pp2-reverse/zig-out/bin/squid5090`
+`ssh iron /opt/cuda/bin/cuobjdump --dump-resource-usage /home/user/Projects/squid5090-pp2-reverse/zig-out/bin/squid5090`
 → `moe_up_tc_kernel<0|1>` REG:54 SHARED:10816, `moe_down_tc_kernel<0>` REG:80, `<1>` REG:94,
 both SHARED:43844, all four `STACK:0 LOCAL:0` (no spill today).
 
@@ -350,14 +350,14 @@ lever only (12/12 leaves GPU1 idle less), not as an MoE lever.
 ```bash
 # resource usage of the live binary (read-only, safe — this is what §1.2 quotes)
 ssh iron /opt/cuda/bin/cuobjdump --dump-resource-usage \
-  /home/iron/Projects/squid5090-pp2-reverse/zig-out/bin/squid5090 | grep -A1 moe_
+  /home/user/Projects/squid5090-pp2-reverse/zig-out/bin/squid5090 | grep -A1 moe_
 
 # whole-step A/B (bench + --pp2 accepted, src/main.zig usage block)
-ssh iron 'cd /home/iron/Projects/squid5090-pp2-reverse && ./zig-out/bin/squid5090 bench \
-  /home/iron/models/inkling-2-mini --pp2 --mode nvfp4 --kv q4 --prompt P1 --max-tokens 256 --runs 6'
+ssh iron 'cd /home/user/Projects/squid5090-pp2-reverse && ./zig-out/bin/squid5090 bench \
+  /home/user/models/inkling-2-mini --pp2 --mode nvfp4 --kv q4 --prompt P1 --max-tokens 256 --runs 6'
 
 # prefill MoE isolation (existing hook: SQUID_PROF_PREFILL -> "moe=<ms>", src/engine.zig:1863)
-ssh iron 'cd … && SQUID_PROF_PREFILL=1 ./zig-out/bin/squid5090 generate /home/iron/models/inkling-2-mini \
+ssh iron 'cd … && SQUID_PROF_PREFILL=1 ./zig-out/bin/squid5090 generate /home/user/models/inkling-2-mini \
   --pp2 --mode nvfp4 --kv q4 --max-tokens 1 --tokens <512-token csv>'
 
 # decode MoE isolation: needs C0, or a standalone harness in the style of tools/p2p_event_smoke.cu:

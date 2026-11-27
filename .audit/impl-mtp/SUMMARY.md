@@ -163,9 +163,9 @@ cd /home/abg/Projects/pp2-opt-wt/mtp
 ./tools/bench_pp2.sh build
 
 # single-GPU vs PP2 greedy token parity at mtp=0 (must PASS unchanged)
-./tools/pp2_parity.sh /home/iron/models/inkling-2-mini \
-  /home/iron/Projects/squid5090/bin/squid5090-3ee093c \
-  /home/iron/scratch/feat_mtp-restore/src/zig-out/bin/squid5090
+./tools/pp2_parity.sh /home/user/models/inkling-2-mini \
+  /home/user/Projects/squid5090/bin/squid5090-3ee093c \
+  /home/user/scratch/feat_mtp-restore/src/zig-out/bin/squid5090
 
 # byte-identical-to-before gate: reference tokens from the pinned commit, then compare
 ./tools/bench_pp2.sh ref                 # builds ad59ef8, writes tools/refs/parity_A_<layout>_mtp0.tokens
