@@ -1387,6 +1387,47 @@ void launch_prefill_global_sconv_prep_store(
     }
 }
 
+// ---------------------------------------------------------------------------
+// OPT-58: is this kernel's grid too small on a 36-SM card, i.e. does it need a
+// split over the KV axis too?  DECISION: no.  Everything below was measured, not
+// guessed (numbers from iron: 36 SMs, 65536 regs/SM, 100 KiB smem/SM, 1536 thr/SM;
+// occupancy from cuobjdump -res-usage on this binary).
+//
+// 1. The grid is not small at the sizes the engine actually launches.
+//    grid = dim3(NUM_KV_HEADS=8, ceil(B/Q_TOK)), so CTAs = 8*ceil(B/32) global and
+//    8*ceil(B/16) local.  engine.zig chunks prefill at prefill_batch_max = 2048
+//    (global) and prefill_local_attn_sub = 256 (local), so the real operating
+//    points are:
+//      B=2048 global -> 512 CTAs | B=256 local -> 128 CTAs
+//      B=512  global -> 128 CTAs | B=288       -> 72 CTAs  (worst case worth tuning)
+// 2. Residency is REGISTER-bound, so more CTAs cannot become more parallelism.
+//      global <fmt,32>: 192 thr, REG:166, SHARED:23552
+//        regs/CTA = 6 warps * 5376 = 32256 -> 65536/32256 = 2 CTAs/SM (smem allows 4)
+//        => 72 CTAs resident per card, i.e. 512 CTAs = 7.1 waves, 128 = 1.8 waves
+//      local  <0,16>  : 96 thr,  REG:167, SHARED:22016 -> 4 CTAs/SM = 144 resident
+//        => 128 CTAs = 0.89 wave (the local path is already exactly one wave)
+//    A KV split multiplies CTAs *past* that 72/144 ceiling: same 2 CTAs/SM, same
+//    warps, plus a partial buffer and an extra merge launch.  It cannot reduce the
+//    KV traffic either (each q-tile CTA still streams the whole prefix; splitting
+//    the prefix only re-partitions it).
+//    The single case below one wave is a prompt's FINAL chunk when B <= 287
+//    (8..64 CTAs): once per prompt, and the fix there is the chunking (feed the
+//    batched path), not the tile geometry.
+// 3. Measured cost structure (this kernel's path, --no-graph, no --pp2):
+//      prompt 7,705 tok  : prefill 2,740.8 ms = 0.3557 ms/token
+//      prompt 15,407 tok : prefill 5,621.4 ms = 0.3649 ms/token
+//    Fitting T(P) = a*P + b*P^2 gives a = 0.347 ms/token and puts the entire
+//    quadratic (attention) term at 70 ms (2.6%) of the 7.7 k fill and 282 ms (5.0%)
+//    of the 15.4 k fill.  Halving attention via split-K would save <=2.5% of prefill
+//    at 15 k context.  (The quadratic term only dominates near 1 M -- P* = a/b --
+//    and at 1 M this kernel is still 512 CTAs per chunk, i.e. still traffic-bound,
+//    not CTA-bound.  The levers there are Q_TOK/`cp.async` staging, which cut bytes,
+//    and actually using this path at all.)
+// 4. Under --pp2 this kernel is never launched: PP2 feeds the DECODE split-K path
+//    in 8-token chunks (pp2_engine.zig:517-530).  For the same 15.4 k-token prompt
+//    that path took 44,607 ms of prefill vs 5,621 ms here (7.9x) -- audit item R4,
+//    not this kernel's geometry, is what matters.
+// ---------------------------------------------------------------------------
 void launch_prefill_flash_attn_tc(
     const float* qrgs, const __nv_bfloat16* rel_proj,
     const void* k_cache, const void* v_cache,
