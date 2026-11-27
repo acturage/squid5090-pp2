@@ -22,50 +22,39 @@ is unreachable from `--pp2`: it is only wired into the single-GPU `Engine.genera
 measurement** — larger contexts add global-attention work, KV traffic and cache pressure, so the
 real curve must be measured (see OPT-111 / `longctx --pp2`).
 
-## The correctness block — a tile-remainder condition, not a length limit
+## The correctness block — current state (2026-11-27, revised twice)
 
-Single-GPU (no `--pp2`) and the per-8 PP2 path agree with each other; batched diverges. The trigger
-is not the prompt length but the length of the batched chunk:
+**Two corrections have been made to this section, both from measurement:**
 
-| prompt | batched chunk | chunk mod 256 | verdict |
-|---|---|---|---|
-| 256 | 248 | 248 | **OK** (zero full tiles) |
-| 512 | 504 | 248 | MISMATCH |
-| 760 | 752 | 240 | OK |
-| 768 | 760 | 248 | MISMATCH |
-| 776 | 768 | 0 | OK |
-| 784 / 792 / 800 | 776 / 784 / 792 | 8 / 16 / 24 | OK |
-| 1024 | 1016 | 248 | MISMATCH |
-| 1032 | 1024 | 0 | OK |
-| 2048 | 2040 | 248 | MISMATCH |
-| 4096 | 2048 then 2040 | 0 then 248 | MISMATCH |
+1. The `chunk % 256 == 248` rule is **disproved**. Retreating 8 tokens (chunk 760 -> 752) still
+   fails at n=768, while the same chunk 752 *passes* at n=760. Same chunk, different outcome, so
+   the residue is not causal.
+2. The "per-8 also diverges at 512" claim is **withdrawn**. Measured three ways, 68014 vs 196997 is
+   a near-tie whose argmax flips with KV format (logit margin +0.049 fp8, +0.26 per-8/fp8,
+   -0.018 per-8/q4, -0.164 per-8/bf16). Per-8 and single-GPU agree to KL 0.0062. Batched is the
+   outlier at KL 0.84-1.0 nats in every KV format (.audit/impl-logits512/SUMMARY.md, copied to
+   docs/audit-2026-11-27/logits512.md).
 
-**Rule, against the per-8 reference: fails iff `chunk > 512` and `chunk % 256 == 248`.**
+**What is established now**
 
-Why the threshold is 512 and not 256: `dispatch_wgemm_tm` selects the tile-M template by batch size
-(`kernels_prefill.cu:1485-1501`), `TM=32` for `B <= 512` and `TM=128` for `B > 512`. Chunk 504 uses
-TM=32 and passes; 760 / 1016 / 2040 use TM=128 and fail. So the defect lives in the **TM=128 tile
-path** at a 248-token remainder, not in the batched chunking as such.
+- The defect is in the **PP2 cross-device batched chunk** (`run_prefill_chunk_batched`), not in a
+  chunk shape: single-GPU also runs a 504-token chunk at n=512 and is correct.
+- It is already present in the **prefill output**: logits at position 511 are wrong before any
+  sampling, and the state entering the final 8-token block is 5.12 off at the first GPU0 core
+  visit (520-token control: 0.26, no element above 0.5).
+- **256-aligned chunking fixes the small-shape cases**: with every batched chunk a whole number of
+  256-token groups, batched == per-8 at 512, 768, 1024, 1536, 2048, 3072, 4096 and 8192, on random
+  non-periodic prompts, both layouts, deterministic across repeats (branch `diag/retreat-248`,
+  commit f343c45). It costs speed: 4,096 tokens 1,490 ms vs 983 ms unaligned.
+- **A second, larger defect remains above 8,192**: at 16,384 and 32,768 the aligned path diverges
+  again, and at 65,536 it degenerates to `220, 68051, 68051, 68051...` - first token right, then
+  repetition, i.e. corrupted context rather than rounding. Prime suspect is the chunk-to-chunk
+  carry (conv ring head / KV positions across successive chunks), not the tail handoff.
 
-**Separate second bug, not to be conflated:** at n=512 the *per-8* PP2 path was reported to
-diverge from single-GPU (196997,825 vs 68014,146043), while at 768 and 1024 per-8 matches
-single-GPU. Measured at 512 (`.audit/impl-logits512/SUMMARY.md`), that is a near-tie, not a
-second defect: the two candidate tokens are 68014 and 196997, and their logit margin is
-+0.049 (single, `--kv fp8`), +0.26 (per-8, fp8), -0.018 (per-8, q4), -0.16 (per-8, bf16).
-So per-8 flips argmax with the KV format while single-GPU keeps 68014 at +0.05..+0.09.
-**Do not assert token identity at 512** - assert distribution distance at the final position
-(KL(per8||cand) < ~0.02 nats, top-20 overlap >= 19/20) or accept either of the top-2 while
-the margin is under ~0.5. Batched, by contrast, is 2.5-2.8 nats off in *every* KV format
-(KL(per8||batched) = 0.84-1.0 nats) - that is the real 512 case, and it is this bug, at a
-chunk of 504. Note it fails on PP2 batched while single-GPU, which also runs one batched
-chunk of 504 at n=512, is correct: the defect is in the PP2 cross-device batched chunk
-(`pp2_engine.zig`, `run_prefill_chunk_batched`), not in the 504 chunk shape itself.
-Comparing batched against per-8 is still right; use single-GPU as the third opinion.
-
-248 = 31 x 8, so the shape is a tail that consumes full 8-token slots and leaves the last slot of a
-32-slot group unwritten, or a mask/loop bound derived from `chunk % 256` with an off-by-one. Suspect
-every derivation of tile count, slot mask or loop bound from `batch_size / 256`, `/ 8`, `>> 8`,
-`& 255` in `cuda/kernels_prefill.cu` and `cuda/kernels_common.cuh`.
+**Test-prompt warning, learned the hard way:** a periodic prompt (a block repeated) makes many
+different contexts return the same argmax, which masks errors at one length and exposes them at
+another. All of the above was re-derived on random non-periodic token streams; do not sweep
+lengths with a repeating prompt.
 
 ## Acceptance bar (all required before this reaches the service)
 
