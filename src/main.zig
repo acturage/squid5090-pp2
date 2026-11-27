@@ -419,6 +419,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
         else
             engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
+        if (st.prompt_exceeds_context) return 1;
         const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
         const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
         const acc_pct: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;
@@ -437,9 +438,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const clamped_runs: usize = @min(@max(runs, 1), bench_runs_max);
         // 1 warmup run (also captures CUDA Graph)
         if (pp2_enabled) {
-            _ = pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
+            const warm = pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), out_tokens_buf, null, null);
+            if (warm.prompt_exceeds_context) return 1;
         } else {
-            _ = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
+            const warm = engine.generate(prompt_ids_buf[0..prompt_len], @min(32, max_tokens), mtp, out_tokens_buf, null, null);
+            if (warm.prompt_exceeds_context) return 1;
         }
 
         var speeds: [bench_runs_max]f64 = undefined;
@@ -456,6 +459,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 pp2_engine.generate_pp2(prompt_ids_buf[0..prompt_len], max_tokens, out_tokens_buf, null, null)
             else
                 engine.generate(prompt_ids_buf[0..prompt_len], max_tokens, mtp, out_tokens_buf, null, null);
+            if (st.prompt_exceeds_context) return 1;
             const dec_toks: f64 = @floatFromInt(if (st.generated_tokens > 0) st.generated_tokens - 1 else 0);
             const tps: f64 = if (st.decode_ms > 0.0) (dec_toks * 1000.0 / st.decode_ms) else 0.0;
             const acc: f64 = if (st.total_drafts > 0) (100.0 * @as(f64, @floatFromInt(st.total_accepted)) / @as(f64, @floatFromInt(st.total_drafts))) else 0.0;

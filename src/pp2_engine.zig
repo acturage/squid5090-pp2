@@ -441,7 +441,16 @@ pub const PP2Engine = struct {
         var stats: engine_mod.GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         tiger.assert(self.initialized);
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
-        if (prompt.len >= self.context_tokens_max) return stats;
+        if (prompt.len >= self.context_tokens_max) {
+            // Not an empty success: a 1M-token run against a smaller --ctx used
+            // to return zeroed stats and exit 0, which reads as a pass.
+            tiger.print_stderr(
+                "[pp2] ERROR prompt_tokens={d} >= ctx={d}: prefill cannot fit in the KV ring, no token can be generated. Raise --ctx or shorten the prompt.\n",
+                .{ prompt.len, self.context_tokens_max },
+            );
+            stats.prompt_exceeds_context = true;
+            return stats;
+        }
 
         var max_new_tokens: u32 = max_new_tokens_in;
         const room: u32 = self.context_tokens_max - @as(u32, @intCast(prompt.len));

@@ -30,6 +30,10 @@ pub const GenerateStats = struct {
     total_drafts: u32 = 0,
     total_accepted: u32 = 0,
     last_token_id: i32 = -1,
+    /// Set when the request was rejected in full: `prompt_tokens >= ctx`, so
+    /// prefill cannot fit and no token can be generated. Callers must treat
+    /// this as a failure; the rest of the struct stays zeroed.
+    prompt_exceeds_context: bool = false,
 };
 
 /// Zero-malloc O(1) n-gram prompt-lookup drafter (inspired by Atomic Engine's hybrid lookup + DSpark fallback).
@@ -915,7 +919,14 @@ pub const Engine = struct {
         tiger.assert(self.weights != null);
         var stats: GenerateStats = .{ .prompt_tokens = @intCast(prompt.len) };
         if (prompt.len == 0 or max_new_tokens_in == 0) return stats;
-        if (prompt.len >= self.context_tokens_max) return stats;
+        if (prompt.len >= self.context_tokens_max) {
+            tiger.print_stderr(
+                "[engine] ERROR prompt_tokens={d} >= ctx={d}: prefill cannot fit, no token can be generated. Raise --ctx or shorten the prompt.\n",
+                .{ prompt.len, self.context_tokens_max },
+            );
+            stats.prompt_exceeds_context = true;
+            return stats;
+        }
 
         var max_new_tokens: u32 = max_new_tokens_in;
         const room: u32 = self.context_tokens_max - @as(u32, @intCast(prompt.len));
