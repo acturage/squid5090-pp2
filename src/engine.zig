@@ -164,6 +164,9 @@ pub const Engine = struct {
     owner_device: ?u32 = null,
 
     arena: vram_arena.VRAMArena = .{},
+    /// Exact bytes of KV cache carved from `arena` at init (every visit this
+    /// device owns plus any DSpark layer). Reported in PP2's VRAM accounting.
+    kv_bytes: u64 = 0,
     stream: ?*anyopaque = null,
     aux_stream: ?*anyopaque = null,
     fork_event: ?*anyopaque = null,
@@ -404,6 +407,7 @@ pub const Engine = struct {
             const vfmt: constants.KVFormat = if (is_glob) kv_format else .bf16;
             self.kv_cap[vi] = @intCast(cap);
             self.alloc_kv_pair(cap, vfmt, &self.k_cache[vi], &self.v_cache[vi], &self.k_scale[vi], &self.v_scale[vi]);
+            self.kv_bytes += constants.kv_cache_pair_vram_bytes(cap, vfmt);
             self.k_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.v_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.kv_dim);
             self.attn_ring[vi] = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
@@ -423,6 +427,7 @@ pub const Engine = struct {
                 const lfmt: constants.KVFormat = if (is_loc) .bf16 else kv_format;
                 self.ds_kv_cap[ml] = @intCast(cap);
                 self.alloc_kv_pair(cap, lfmt, &self.ds_k_cache[ml], &self.ds_v_cache[ml], &self.ds_k_scale[ml], &self.ds_v_scale[ml]);
+                self.kv_bytes += constants.kv_cache_pair_vram_bytes(cap, lfmt);
             }
             self.ds_f_ring = self.arena.alloc_many(f32, constants.sconv_ring_slots * constants.hidden_dim);
         }

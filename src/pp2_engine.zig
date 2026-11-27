@@ -123,7 +123,41 @@ pub const PP2Engine = struct {
             "[pp2] devices=0,1 layout={s} ctx={d} kv={s} mtp=off graphs={s}\n",
             .{ pp2.getLayout().name(), context_tokens_max, kv_format.name(), if (use_graphs) "on" else "off" },
         );
+        self.logVramAccounting();
         return true;
+    }
+
+    /// One line of PP2's own VRAM accounting, per device, in MiB so it compares
+    /// directly with `nvidia-smi --query-gpu=memory.used`. Each arena is a single
+    /// cudaMalloc; `resident` is weights + runtime arena (which contains the KV
+    /// cache), and it excludes the CUDA context, cuBLAS handles and any transient
+    /// workspace, so a 1M process may show more than this in nvidia-smi.
+    fn logVramAccounting(self: *PP2Engine) void {
+        const mib: u64 = 1024 * 1024;
+        var line_buf: [512]u8 = undefined;
+        var w = tiger.ByteWriter.init(&line_buf);
+        var device: u32 = 0;
+        while (device < pp2.device_count) : (device += 1) {
+            const weights_bytes = self.weights[device].arena.capacity_bytes;
+            const runtime_bytes = self.engines[device].arena.capacity_bytes;
+            const kv_bytes = self.engines[device].kv_bytes;
+            tiger.assert(runtime_bytes >= kv_bytes);
+            w.append_fmt(
+                "{s}gpu{d} weights={d}MiB runtime={d}MiB kv={d}MiB resident={d}MiB",
+                .{
+                    if (device == 0) "" else " | ",
+                    device,
+                    weights_bytes / mib,
+                    runtime_bytes / mib,
+                    kv_bytes / mib,
+                    (weights_bytes + runtime_bytes) / mib,
+                },
+            );
+        }
+        tiger.print_stdout(
+            "[pp2-vram] {s} (estimate: excludes CUDA context, cuBLAS, workspace)\n",
+            .{w.slice()},
+        );
     }
 
     fn verify_weight_scales(self: *PP2Engine) void {
